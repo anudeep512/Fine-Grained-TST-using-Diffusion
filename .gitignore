@@ -1,0 +1,23 @@
+# editor / OS noise
+*.swp
+*.swo
+*~
+.DS_Store
+
+# python
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+*.egg-info/
+
+# training artifacts (not committed)
+diffusiom_models/
+diffusion_models/
+generation_outputs/
+runs/
+wandb/
+
+# local env
+.env
+.venv/
+venv/

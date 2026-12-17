@@ -1,0 +1,17 @@
+RuntimeError: use_libuv was requested but PyTorch was build without libuv support --> https://github.com/RVC-Boss/GPT-SoVITS/issues/1357
+
+
+WSL usage:
+ln -s /mnt/C
+cd c/TopicsInDL
+
+sudo umount /mnt/t
+sudo rmdir /mnt/t
+
+venv: (https://medium.com/@AgnesMbiti/creating-a-python-virtual-environment-on-ubuntu-22-04-5efc173ce655)
+source venv/bin/activate
+deactivate
+
+for nlg-eval:
+
+https://github.com/Maluuba/nlg-eval (python==3.6 and java==1.8.0(or higher))

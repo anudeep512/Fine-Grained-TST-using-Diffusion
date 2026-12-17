@@ -1,0 +1,64 @@
+File to work with:
+
+run_train.py:
+
+In this we pass all the required arguments for the training of the model
+
+
+Step 1/9000: Time taken = 6.3836 seconds
+Validation Loss: 3.7641544342041016
+
+Step 501/9000: Time taken = 5.4907 seconds
+Validation Loss: 0.588994026184082
+
+Step 1001/9000: Time taken = 5.5217 seconds
+Validation Loss: 0.442997545003891
+
+Step 1501/9000: Time taken = 5.5217 seconds
+Validation Loss: 0.25988805294036865
+
+Step 2001/9000: Time taken = 5.5336 seconds
+Validation Loss: 0.24186840653419495
+
+Step 2501/9000: Time taken = 5.4627 seconds
+Validation Loss: 0.19863128662109375
+
+Step 3001/9000: Time taken = 5.5501 seconds
+Validation Loss: 0.16529053449630737
+
+Step 3501/9000: Time taken = 5.5532 seconds
+Validation Loss: 0.12790831923484802
+
+Step 4001/9000: Time taken = 6.4363 seconds
+Validation Loss: 0.15344098210334778
+
+Step 4501/9000: Time taken = 5.4201 seconds
+Validation Loss: 0.19643765687942505
+
+Step 5001/9000: Time taken = 5.5310 seconds
+Validation Loss: 0.14197532832622528
+
+Step 5501/9000: Time taken = 6.5288 seconds
+Validation Loss: 0.07328995317220688
+
+Step 6001/9000: Time taken = 5.4716 seconds
+Validation Loss: 0.1437683403491974
+
+Step 6501/9000: Time taken = 6.3736 seconds
+Validation Loss: 0.30733752250671387
+
+Step 7001/9000: Time taken = 5.5501 seconds
+Validation Loss: 0.13920679688453674
+
+Step 7501/9000: Time taken = 5.7260 seconds
+Validation Loss: 0.07814642786979675
+
+Step 8001/9000: Time taken = 6.7684 seconds
+Validation Loss: 0.2694544196128845
+
+Step 8501/9000: Time taken = 5.5010 seconds
+Validation Loss: 0.261750191450119
+
+Step 8501/9000: Time taken = 5.5010 seconds
+Validation Loss: 0.31860370490625
+

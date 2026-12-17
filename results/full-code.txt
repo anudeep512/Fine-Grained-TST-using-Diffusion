@@ -1,0 +1,4148 @@
+Directory Structure:
+-------------------
+/ 
+├── diffuseq/
+│   ├── utils/
+│   │   ├── __init__.py
+│   │   ├── dist_util.py
+│   │   ├── fp16_util.py
+│   │   ├── logger.py
+│   │   ├── losses.py
+│   │   └── nn.py
+│   ├── __init__.py
+│   ├── config.json
+│   ├── gaussian_diffusion.py
+│   ├── rounding.py
+│   ├── step_sample.py
+│   ├── text_datasets.py
+│   └── transformer_model.py
+├── scripts/
+│   ├── eval_seq2seq.py
+│   ├── run_decode.py
+│   ├── run_decode.sh
+│   ├── run_decode2.sh
+│   ├── run_train.py
+│   ├── tohypref.py
+│   └── train.sh
+├── basic_utils.py
+├── README.md
+├── requirements.txt
+├── sample_seq2seq.py
+├── train.py
+├── train_util.py
+└── tsne.py
+
+File Contents:
+--------------
+File: .\basic_utils.py
+--------------------------------------------------
+Content of .\basic_utils.py:
+import argparse
+import torch
+import json, os
+import time
+
+from diffuseq import gaussian_diffusion as gd
+from diffuseq.gaussian_diffusion import SpacedDiffusion, space_timesteps
+from diffuseq.transformer_model import TransformerNetModel
+from transformers import AutoTokenizer, PreTrainedTokenizerFast
+
+class myTokenizer():
+    """
+    Load tokenizer from bert config or defined BPE vocab dict
+    """
+    ################################################
+    ### You can custome your own tokenizer here. ###
+    ################################################
+    def __init__(self, args):
+        if args.vocab == 'bert':
+            tokenizer = AutoTokenizer.from_pretrained(args.config_name)
+            self.tokenizer = tokenizer
+            self.sep_token_id = tokenizer.sep_token_id
+            self.pad_token_id = tokenizer.pad_token_id
+            # save
+            tokenizer.save_pretrained(args.checkpoint_path)
+        else: 
+            # load vocab from the path
+            print('#'*30, 'load vocab from', args.vocab)
+            vocab_dict = {'[START]': 0, '[END]': 1, '[UNK]':2, '[PAD]':3}
+            with open(args.vocab, 'r', encoding='utf-8') as f:
+                for row in f:
+                    vocab_dict[row.strip().split(' ')[0]] = len(vocab_dict)
+            self.tokenizer = vocab_dict
+            self.rev_tokenizer = {v: k for k, v in vocab_dict.items()}
+            self.sep_token_id = vocab_dict['[END]']
+            self.pad_token_id = vocab_dict['[PAD]']
+            # save
+            if int(os.environ['LOCAL_RANK']) == 0:
+                path_save_vocab = f'{args.checkpoint_path}/vocab.json'
+                with open(path_save_vocab, 'w') as f:
+                    json.dump(vocab_dict, f)
+                
+        self.vocab_size = len(self.tokenizer)
+        args.vocab_size = self.vocab_size # update vocab size in args
+    
+    def encode_token(self, sentences):
+        if isinstance(self.tokenizer, dict):
+            input_ids = [[0] + [self.tokenizer.get(x, self.tokenizer['[UNK]']) for x in seq.split()] + [1] for seq in sentences]
+        elif isinstance(self.tokenizer, PreTrainedTokenizerFast):
+            input_ids = self.tokenizer(sentences, add_special_tokens=True)['input_ids']
+        else:
+            assert False, "invalid type of vocab_dict"
+        return input_ids
+        
+    def decode_token(self, seq):
+        if isinstance(self.tokenizer, dict):
+            seq = seq.squeeze(-1).tolist()
+            while len(seq)>0 and seq[-1] == self.pad_token_id:
+                seq.pop()
+            tokens = " ".join([self.rev_tokenizer[x] for x in seq]).replace('__ ', '').replace('@@ ', '')
+        elif isinstance(self.tokenizer, PreTrainedTokenizerFast):
+            seq = seq.squeeze(-1).tolist()
+            while len(seq)>0 and seq[-1] == self.pad_token_id:
+                seq.pop()
+            tokens = self.tokenizer.decode(seq)
+        else:
+            assert False, "invalid type of vocab_dict"
+        return tokens
+
+
+def load_model_emb(args, tokenizer):
+    ### random emb or pre-defined embedding like glove embedding. You can custome your own init here.
+    #"""
+    model = torch.nn.Embedding(tokenizer.vocab_size, args.hidden_dim)
+    path_save = '{}/random_emb.torch'.format(args.checkpoint_path)
+    if int(os.environ['LOCAL_RANK']) == 0:
+        if os.path.exists(path_save):
+            print('reload the random embeddings', model)
+            model.load_state_dict(torch.load(path_save))
+        else:
+            print('initializing the random embeddings', model)
+            torch.nn.init.normal_(model.weight)
+            torch.save(model.state_dict(), path_save)
+    else:
+        while not os.path.exists(path_save):
+            time.sleep(1)
+        print('reload the random embeddings', model)
+        model.load_state_dict(torch.load(path_save))
+    """
+    from transformers import BertTokenizer, BertForMaskedLM
+    #tokenizer = BertTokenizer.from_pretrained('bert-base-uncased')
+    model = BertForMaskedLM.from_pretrained('bert-base-uncased').bert.embeddings.word_embeddings
+    for param in model.parameters():
+        param.requires_grad=False
+    """
+    return model, tokenizer
+
+
+def load_tokenizer(args):
+    tokenizer = myTokenizer(args)
+    return tokenizer
+
+def load_defaults_config():
+    """
+    Load defaults for training args.
+    """
+    with open('diffuseq/config.json', 'r') as f:
+        return json.load(f)
+
+
+def create_model_and_diffusion(
+    hidden_t_dim,
+    hidden_dim,
+    vocab_size,
+    config_name,
+    use_plm_init,
+    dropout,
+    diffusion_steps,
+    noise_schedule,
+    learn_sigma,
+    timestep_respacing,
+    predict_xstart,
+    rescale_timesteps,
+    sigma_small,
+    rescale_learned_sigmas,
+    use_kl,
+    notes,
+    **kwargs,
+):
+    model = TransformerNetModel(
+        input_dims=hidden_dim,
+        output_dims=(hidden_dim if not learn_sigma else hidden_dim*2),
+        hidden_t_dim=hidden_t_dim,
+        dropout=dropout,
+        config_name=config_name,
+        vocab_size=vocab_size,
+        init_pretrained=use_plm_init
+    )
+
+    betas = gd.get_named_beta_schedule(noise_schedule, diffusion_steps)
+
+    if not timestep_respacing:
+        timestep_respacing = [diffusion_steps]
+
+    diffusion = SpacedDiffusion(
+        use_timesteps=space_timesteps(diffusion_steps, timestep_respacing),
+        betas=betas,
+        rescale_timesteps=rescale_timesteps,
+        predict_xstart=predict_xstart,
+        learn_sigmas = learn_sigma,
+        sigma_small = sigma_small,
+        use_kl = use_kl,
+        rescale_learned_sigmas=rescale_learned_sigmas
+    )
+
+    return model, diffusion
+
+
+def add_dict_to_argparser(parser, default_dict):
+    for k, v in default_dict.items():
+        v_type = type(v)
+        if v is None:
+            v_type = str
+        elif isinstance(v, bool):
+            v_type = str2bool
+        parser.add_argument(f"--{k}", default=v, type=v_type)
+
+
+def args_to_dict(args, keys):
+    return {k: getattr(args, k) for k in keys}
+
+
+def str2bool(v):
+    """
+    https://stackoverflow.com/questions/15008758/parsing-boolean-values-with-argparse
+    """
+    if isinstance(v, bool):
+        return v
+    if v.lower() in ("yes", "true", "t", "y", "1"):
+        return True
+    elif v.lower() in ("no", "false", "f", "n", "0"):
+        return False
+    else:
+        raise argparse.ArgumentTypeError("boolean value expected")
+
+
+File: .\README.md
+--------------------------------------------------
+Content of .\README.md:
+# DiffuSeq_StylePTB
+
+This repository is contains code for reproducing the results in [Fine-grained Text Style Transfer with Diffusion-Based Language Models](https://arxiv.org/abs/2305.19512).
+
+The majority of code from this repository is taken or adapted from [DiffuSeq repository](https://github.com/Shark-NLP/DiffuSeq). Please see their repository for environment configuration and package installation instructions.
+
+We included the processed data of [StylePTB](https://github.com/lvyiwei1/StylePTB) under the dataset folder. Each subfolder is either a single style transfer (such as "VEM" for verb emphasis), the combined dataset for multitask training ("multitask"), or compositional style transfers (such as "Tense + PP Removal").
+
+To train a model on a particular dataset, first go into the `scripts` directory with `cd scripts`. Then, in `train.sh`, edit the field "data_dir" to your desired dataset (for example, to train on the transfer "verb emphiasis", set data_dir to ".../datasets/VEM"). Also edit "dataset" and "notes" to the desired dataset name. Then you can start training by `bash train.sh`.
+
+When training is done, trained model checkpoints will show up under `diffusiom_models/`. To run inference, edit `run_decode.sh` to include your desired dataset as well as the checkpoint you want to use. Then, run `bash run_decode.sh`. The result will be under `generation_outputs/` folder.
+
+To evaluate the results, use `tohypref.py` to convert an output json under `generation_outputs/` into hypothesis+reference. Then use [nlgeval](https://github.com/Maluuba/nlg-eval) to evaluate metrics between `../hyp.txt` and `../ref.txt` using 
+```
+nlg-eval --hypothesis ../hyp.txt --references ../ref.txt
+```
+
+
+
+File: .\requirements.txt
+--------------------------------------------------
+Content of .\requirements.txt:
+bert_score
+blobfile
+nltk
+numpy
+packaging
+psutil
+PyYAML
+setuptools
+spacy
+torch
+torchmetrics
+tqdm
+transformers
+wandb
+datasets
+
+
+
+File: .\sample_seq2seq.py
+--------------------------------------------------
+Content of .\sample_seq2seq.py:
+"""
+Generate a large batch of image samples from a model and save them as a large
+numpy array. This can be used to produce samples for FID evaluation.
+"""
+
+import argparse
+import os, json
+from tracemalloc import start
+
+import numpy as np
+import torch as th
+import torch.distributed as dist
+from transformers import set_seed
+from diffuseq.rounding import denoised_fn_round, get_weights
+from diffuseq.text_datasets import load_data_text
+
+# from nltk.translate.bleu_score import sentence_bleu, SmoothingFunction
+
+import time
+from diffuseq.utils import dist_util, logger
+from functools import partial
+from basic_utils import (
+    load_defaults_config,
+    create_model_and_diffusion,
+    add_dict_to_argparser,
+    args_to_dict,
+    load_model_emb,
+    load_tokenizer
+)
+
+def create_argparser():
+    defaults = dict(model_path='', step=0, out_dir='', top_p=0)
+    decode_defaults = dict(split='valid', clamp_step=0, seed2=105, clip_denoised=False)
+    defaults.update(load_defaults_config())
+    defaults.update(decode_defaults)
+    parser = argparse.ArgumentParser()
+    add_dict_to_argparser(parser, defaults)
+    return parser
+
+
+def main():
+    args = create_argparser().parse_args()
+
+    dist_util.setup_dist()
+    logger.configure()
+    print(args.model_path)
+    # load configurations.
+    oldpath = args.model_path
+    config_path = os.path.join(os.path.split(args.model_path)[0], "training_args.json")
+    print(config_path)
+    # sys.setdefaultencoding('utf-8')
+    with open(config_path, 'rb', ) as f:
+        training_args = json.load(f)
+    training_args['batch_size'] = args.batch_size
+    args.__dict__.update(training_args)
+
+    logger.log("### Creating model and diffusion...")
+    model, diffusion = create_model_and_diffusion(
+        **args_to_dict(args, load_defaults_config().keys())
+    )
+    print(args.model_path)
+    args.model_path = oldpath
+    model.load_state_dict(
+        dist_util.load_state_dict(args.model_path, map_location="cpu")
+    )
+
+    pytorch_total_params = sum(p.numel() for p in model.parameters())
+    logger.log(f'### The parameter count is {pytorch_total_params}')
+
+    model.to(dist_util.dev())
+    model.eval()
+
+    tokenizer = load_tokenizer(args)
+    model_emb, tokenizer = load_model_emb(args, tokenizer)
+
+    model_emb.weight = th.nn.Parameter(model.word_embedding.weight.clone().cpu())
+    model_emb_copy = get_weights(model_emb, args)
+
+    set_seed(args.seed2)
+
+    print("### Sampling...on", args.split)
+
+    ## load data
+    data_valid = load_data_text(
+        batch_size=args.batch_size,
+        seq_len=args.seq_len,
+        deterministic=True,
+        data_args=args,
+        split=args.split,
+        loaded_vocab=tokenizer,
+        model_emb=model_emb.cpu(), # using the same embedding wight with tranining data
+        loop=False
+    )
+
+    start_t = time.time()
+    
+    # batch, cond = next(data_valid)
+    # print(batch.shape)
+
+    model_base_name = os.path.basename(os.path.split(args.model_path)[0]) + f'.{os.path.split(args.model_path)[1]}'
+    out_dir = os.path.join(args.out_dir, f"{model_base_name.split('.ema')[0]}")
+    if not os.path.isdir(out_dir):
+        os.mkdir(out_dir)
+
+    out_path = os.path.join(out_dir, f"ema{model_base_name.split('.ema')[1]}.samples")
+    if not os.path.isdir(out_path):
+        os.mkdir(out_path)
+    out_path = os.path.join(out_path, f"seed{args.seed2}_step{args.clamp_step}.json")
+    # fout = open(out_path, 'a')
+
+    all_test_data = []
+
+    try:
+        while True:
+            batch, cond = next(data_valid)
+            # print(batch.shape)
+            all_test_data.append(cond)
+
+    except StopIteration:
+        print('### End of reading iteration...')
+    
+    from tqdm import tqdm
+
+    for cond in tqdm(all_test_data):
+
+        input_ids_x = cond.pop('input_ids').to(dist_util.dev())
+        x_start = model.get_embeds(input_ids_x)
+        input_ids_mask = cond.pop('input_mask')
+        input_ids_mask_ori = input_ids_mask
+
+        noise = th.randn_like(x_start)
+        input_ids_mask = th.broadcast_to(input_ids_mask.unsqueeze(dim=-1), x_start.shape).to(dist_util.dev())
+        x_noised = th.where(input_ids_mask==0, x_start, noise)
+        model_kwargs = {}
+
+        if args.step == args.diffusion_steps:
+            args.use_ddim = False
+            step_gap = 1
+        else:
+            args.use_ddim = True
+            step_gap = args.diffusion_steps//args.step
+
+        sample_fn = (
+            diffusion.p_sample_loop if not args.use_ddim else diffusion.ddim_sample_loop
+        )
+
+        sample_shape = (x_noised.shape[0], args.seq_len, args.hidden_dim)
+
+        samples = sample_fn(
+            model,
+            sample_shape,
+            noise=x_noised,
+            clip_denoised=args.clip_denoised,
+            denoised_fn=partial(denoised_fn_round, args, model_emb_copy.cuda()),
+            model_kwargs=model_kwargs,
+            top_p=args.top_p,
+            clamp_step=args.clamp_step,
+            clamp_first=True,
+            mask=input_ids_mask,
+            x_start=x_start,
+            gap=step_gap
+        )
+
+        model_emb_copy.cpu()
+        # print(samples[0].shape) # samples for each step
+
+        sample = samples[-1]
+        gathered_samples = [th.zeros_like(sample) for _ in range(dist.get_world_size())]
+        dist.all_gather(gathered_samples, sample)
+        all_sentence = [sample.cpu().numpy() for sample in gathered_samples]
+
+        # print('sampling takes {:.2f}s .....'.format(time.time() - start_t))
+
+        word_lst_recover = []
+        word_lst_ref = []
+        word_lst_source = []
+
+
+        arr = np.concatenate(all_sentence, axis=0)
+        x_t = th.tensor(arr).cuda()
+        # print('decoding for seq2seq', )
+        # print(arr.shape)
+
+        reshaped_x_t = x_t
+        logits = model.get_logits(reshaped_x_t)  # bsz, seqlen, vocab
+
+        cands = th.topk(logits, k=1, dim=-1)
+        sample = cands.indices
+        # tokenizer = load_tokenizer(args)
+
+        for seq, input_mask in zip(cands.indices, input_ids_mask_ori):
+            len_x = args.seq_len - sum(input_mask).tolist()
+            tokens = tokenizer.decode_token(seq[len_x:])
+            word_lst_recover.append(tokens)
+
+        for seq, input_mask in zip(input_ids_x, input_ids_mask_ori):
+            # tokens = tokenizer.decode_token(seq)
+            len_x = args.seq_len - sum(input_mask).tolist()
+            word_lst_source.append(tokenizer.decode_token(seq[:len_x]))
+            word_lst_ref.append(tokenizer.decode_token(seq[len_x:]))
+
+        fout = open(out_path, 'a')
+        for (recov, ref, src) in zip(word_lst_recover, word_lst_ref, word_lst_source):
+            print(json.dumps({"recover": recov, "reference": ref, "source": src}), file=fout)
+        fout.close()
+
+    print('### Total takes {:.2f}s .....'.format(time.time() - start_t))
+    print(f'### Written the decoded output to {out_path}')
+
+if __name__ == "__main__":
+    main()
+
+
+File: .\train.py
+--------------------------------------------------
+Content of .\train.py:
+"""
+Train a diffusion model on images.
+"""
+
+import argparse
+import json, torch, os
+import numpy as np
+from diffuseq.utils import dist_util, logger
+from diffuseq.text_datasets import load_data_text
+from diffuseq.step_sample import create_named_schedule_sampler
+from basic_utils import (
+    load_defaults_config,
+    create_model_and_diffusion,
+    args_to_dict,
+    add_dict_to_argparser,
+    load_model_emb,
+    load_tokenizer
+)
+from train_util import TrainLoop
+from transformers import set_seed
+# import wandb
+
+### custom your wandb setting here ###
+# os.environ["WANDB_API_KEY"] = "your-wandb-id"
+#os.environ["WANDB_MODE"] = "offline"
+
+def create_argparser():
+    defaults = dict()
+    defaults.update(load_defaults_config())
+    parser = argparse.ArgumentParser()
+    add_dict_to_argparser(parser, defaults) # update latest args according to argparse
+    return parser
+
+def main():
+    args = create_argparser().parse_args()
+    set_seed(args.seed) 
+    dist_util.setup_dist()
+    logger.configure()
+    logger.log("### Creating data loader...")
+
+    tokenizer = load_tokenizer(args)
+    model_weight, tokenizer = load_model_emb(args, tokenizer)
+
+    data = load_data_text(
+        batch_size=args.batch_size,
+        seq_len=args.seq_len,
+        data_args = args,
+        loaded_vocab=tokenizer,
+        model_emb=model_weight # use model's weights as init
+    )
+    next(data)
+
+    data_valid = load_data_text(
+        batch_size=args.batch_size,
+        seq_len=args.seq_len,
+        data_args=args,
+        split='valid',
+        deterministic=True,
+        loaded_vocab=tokenizer,
+        model_emb=model_weight # using the same embedding wight with tranining data
+    )
+
+    print('#'*30, 'size of vocab', args.vocab_size)
+
+    logger.log("### Creating model and diffusion...")
+    # print('#'*30, 'CUDA_VISIBLE_DEVICES', os.environ['CUDA_VISIBLE_DEVICES'])
+    model, diffusion = create_model_and_diffusion(
+        **args_to_dict(args, load_defaults_config().keys())
+    )
+    #if args.model_path is not None and args.model_path != 'None':
+    #    model.load_state_dict(
+    #        dist_util.load_state_dict(args.model_path, map_location="cpu")
+    #    )
+    # print('#'*30, 'cuda', dist_util.dev())
+    model.to(dist_util.dev()) #  DEBUG **
+    # model.cuda() #  DEBUG **
+
+    pytorch_total_params = sum(p.numel() for p in model.parameters())
+
+    logger.log(f'### The parameter count is {pytorch_total_params}')
+    schedule_sampler = create_named_schedule_sampler(args.schedule_sampler, diffusion)
+
+    logger.log(f'### Saving the hyperparameters to {args.checkpoint_path}/training_args.json')
+    with open(f'{args.checkpoint_path}/training_args.json', 'w') as f:
+        json.dump(args.__dict__, f, indent=2)
+
+    # if ('LOCAL_RANK' not in os.environ) or (int(os.environ['LOCAL_RANK']) == 0):
+    #     wandb.init(
+    #         project=os.getenv("WANDB_PROJECT", "DiffuSeq"),
+    #         name=args.checkpoint_path,
+    #     )
+    #     wandb.config.update(args.__dict__, allow_val_change=True)
+
+    logger.log("### Training...")
+
+    TrainLoop(
+        model=model,
+        diffusion=diffusion,
+        data=data,
+        batch_size=args.batch_size,
+        microbatch=args.microbatch,
+        lr=args.lr,
+        ema_rate=args.ema_rate,
+        log_interval=args.log_interval,
+        save_interval=args.save_interval,
+        resume_checkpoint=args.resume_checkpoint,
+        use_fp16=args.use_fp16,
+        fp16_scale_growth=args.fp16_scale_growth,
+        schedule_sampler=schedule_sampler,
+        weight_decay=args.weight_decay,
+        learning_steps=args.learning_steps,
+        checkpoint_path=args.checkpoint_path,
+        gradient_clipping=args.gradient_clipping,
+        eval_data=data_valid,
+        eval_interval=args.eval_interval
+    ).run_loop()
+
+if __name__ == "__main__":
+    main()
+
+
+File: .\train_util.py
+--------------------------------------------------
+Content of .\train_util.py:
+import copy
+import functools
+import os
+
+import blobfile as bf
+import numpy as np
+import torch as th
+import torch.distributed as dist
+from torch.nn.parallel.distributed import DistributedDataParallel as DDP
+from torch.optim import AdamW
+import io
+
+from diffuseq.utils import dist_util, logger
+from diffuseq.utils.fp16_util import (
+    make_master_params,
+    master_params_to_model_params,
+    model_grads_to_master_grads,
+    unflatten_master_params,
+    zero_grad,
+)
+from diffuseq.utils.nn import update_ema
+from diffuseq.step_sample import LossAwareSampler, UniformSampler
+
+# For ImageNet experiments, this was a good default value.
+# We found that the lg_loss_scale quickly climbed to
+# 20-21 within the first ~1K steps of training.
+INITIAL_LOG_LOSS_SCALE = 20.0
+
+
+class TrainLoop:
+    def __init__(
+        self,
+        *,
+        model,
+        diffusion,
+        data,
+        batch_size,
+        microbatch,
+        lr,
+        ema_rate,
+        log_interval,
+        save_interval,
+        resume_checkpoint,
+        use_fp16=False,
+        fp16_scale_growth=1e-3,
+        schedule_sampler=None,
+        weight_decay=0.0,
+        learning_steps=0,
+        checkpoint_path='',
+        gradient_clipping=-1.,
+        eval_data=None,
+        eval_interval=-1,
+    ):
+        self.model = model
+        self.diffusion = diffusion
+        self.data = data
+        self.eval_data = eval_data
+        self.batch_size = batch_size
+        self.microbatch = microbatch if microbatch > 0 else batch_size
+        self.lr = lr
+        self.ema_rate = (
+            [ema_rate]
+            if isinstance(ema_rate, float)
+            else [float(x) for x in ema_rate.split(",")]
+        )
+        self.log_interval = log_interval
+        self.eval_interval = eval_interval
+        self.save_interval = save_interval
+        self.resume_checkpoint = resume_checkpoint
+        self.use_fp16 = use_fp16
+        self.fp16_scale_growth = fp16_scale_growth
+        self.schedule_sampler = schedule_sampler or UniformSampler(diffusion)
+        self.weight_decay = weight_decay
+        self.learning_steps = learning_steps
+        self.gradient_clipping = gradient_clipping
+
+        self.step = 0
+        self.resume_step = 0
+        self.global_batch = self.batch_size * dist.get_world_size()
+
+        self.model_params = list(self.model.parameters())
+        self.master_params = self.model_params
+        self.lg_loss_scale = INITIAL_LOG_LOSS_SCALE
+        self.sync_cuda = th.cuda.is_available()
+
+        self.checkpoint_path = checkpoint_path # DEBUG **
+
+        self._load_and_sync_parameters()
+        if self.use_fp16:
+            self._setup_fp16()
+
+        self.opt = AdamW(self.master_params, lr=self.lr, weight_decay=self.weight_decay)
+        if self.resume_step:
+            # self._load_optimizer_state()
+            frac_done = (self.step + self.resume_step) / self.learning_steps
+            lr = self.lr * (1 - frac_done)
+            self.opt = AdamW(self.master_params, lr=lr, weight_decay=self.weight_decay)
+            # Model was resumed, either due to a restart or a checkpoint
+            # being specified at the command line.
+            self.ema_params = [
+                self._load_ema_parameters(rate) for rate in self.ema_rate
+            ]
+        else:
+            self.ema_params = [
+                copy.deepcopy(self.master_params) for _ in range(len(self.ema_rate))
+            ]
+
+        if th.cuda.is_available(): # DEBUG **
+            self.use_ddp = True
+            print(dist_util.dev())
+            self.ddp_model = DDP(
+                self.model,
+                device_ids=[dist_util.dev()],
+                output_device=dist_util.dev(),
+                broadcast_buffers=False,
+                bucket_cap_mb=128,
+                find_unused_parameters=False,
+            )
+        else:
+            if dist.get_world_size() > 1:
+                logger.warn(
+                    "Distributed training requires CUDA. "
+                    "Gradients will not be synchronized properly!"
+                )
+            self.use_ddp = False
+            self.ddp_model = self.model
+
+    def _load_and_sync_parameters(self):
+        resume_checkpoint = find_resume_checkpoint() or self.resume_checkpoint
+
+        if resume_checkpoint[-3:] == '.pt':
+            self.resume_step = parse_resume_step_from_filename(resume_checkpoint)
+            if dist.get_rank() == 0:
+                logger.log(f"loading model from checkpoint: {resume_checkpoint}...")
+                self.model.load_state_dict(
+                    dist_util.load_state_dict(
+                        actual_model_path(resume_checkpoint), map_location=dist_util.dev()
+                    )
+                )
+
+        dist_util.sync_params(self.model.parameters())
+
+    def _load_ema_parameters(self, rate):
+        ema_params = copy.deepcopy(self.master_params)
+
+        main_checkpoint = find_resume_checkpoint() or self.resume_checkpoint
+        ema_checkpoint = find_ema_checkpoint(main_checkpoint, self.resume_step, rate)
+        if ema_checkpoint:
+            if dist.get_rank() == 0:
+                logger.log(f"loading EMA from checkpoint: {ema_checkpoint}...")
+                state_dict = dist_util.load_state_dict(
+                    actual_model_path(ema_checkpoint), map_location=dist_util.dev()
+                )
+                ema_params = self._state_dict_to_master_params(state_dict)
+
+        dist_util.sync_params(ema_params)
+        return ema_params
+
+    def _load_optimizer_state(self):
+        main_checkpoint = find_resume_checkpoint() or self.resume_checkpoint
+        if bf.exists(main_checkpoint):
+            logger.log(f"loading optimizer state from checkpoint: {main_checkpoint}")
+            state_dict = dist_util.load_state_dict(
+                actual_model_path(main_checkpoint), map_location=dist_util.dev()
+            )
+            self.opt.load_state_dict(state_dict)
+
+    def _setup_fp16(self):
+        self.master_params = make_master_params(self.model_params)
+        self.model.convert_to_fp16()
+
+    def run_loop(self):
+        while (
+            not self.learning_steps
+            or self.step + self.resume_step < self.learning_steps
+        ):
+            batch, cond = next(self.data)
+            self.run_step(batch, cond)
+            if self.step % self.log_interval == 0:
+                logger.dumpkvs()
+            if self.eval_data is not None and self.step % self.eval_interval == 0:
+                batch_eval, cond_eval = next(self.eval_data)
+                self.forward_only(batch_eval, cond_eval)
+                print('eval on validation set')
+                logger.dumpkvs()
+            if self.step > 0 and self.step % self.save_interval == 0:
+                self.save()
+                # Run for a finite amount of time in integration tests.
+                if os.environ.get("DIFFUSION_TRAINING_TEST", "") and self.step > 0:
+                    return
+            self.step += 1
+        # Save the last checkpoint if it wasn't already saved.
+        if (self.step - 1) % self.save_interval != 0:
+            self.save()
+
+    def run_step(self, batch, cond):
+        self.forward_backward(batch, cond)
+        if self.use_fp16:
+            self.optimize_fp16()
+        else:
+            self.optimize_normal()
+        self.log_step()
+
+    def forward_only(self, batch, cond):
+        with th.no_grad():
+            zero_grad(self.model_params)
+            for i in range(0, batch.shape[0], self.microbatch):
+                micro = batch[i: i + self.microbatch].to(dist_util.dev())
+                micro_cond = {
+                    k: v[i: i + self.microbatch].to(dist_util.dev())
+                    for k, v in cond.items()
+                }
+                last_batch = (i + self.microbatch) >= batch.shape[0]
+                t, weights = self.schedule_sampler.sample(micro.shape[0], dist_util.dev())
+                # print(micro_cond.keys())
+                compute_losses = functools.partial(
+                    self.diffusion.training_losses,
+                    self.ddp_model,
+                    micro,
+                    t,
+                    model_kwargs=micro_cond,
+                )
+
+                if last_batch or not self.use_ddp:
+                    losses = compute_losses()
+                else:
+                    with self.ddp_model.no_sync():
+                        losses = compute_losses()
+
+                log_loss_dict(
+                    self.diffusion, t, {f"eval_{k}": v * weights for k, v in losses.items()}
+                )
+
+
+    def forward_backward(self, batch, cond):
+        zero_grad(self.model_params)
+        for i in range(0, batch.shape[0], self.microbatch):
+            micro = batch[i : i + self.microbatch].to(dist_util.dev())
+            micro_cond = {
+                k: v[i : i + self.microbatch].to(dist_util.dev())
+                for k, v in cond.items()
+            }
+            last_batch = (i + self.microbatch) >= batch.shape[0]
+            t, weights = self.schedule_sampler.sample(micro.shape[0], dist_util.dev())
+            # print(micro_cond.keys())
+            compute_losses = functools.partial(
+                self.diffusion.training_losses,
+                self.ddp_model,
+                micro,
+                t,
+                model_kwargs=micro_cond,
+            )
+
+            if last_batch or not self.use_ddp:
+                losses = compute_losses()
+            else:
+                with self.ddp_model.no_sync():
+                    losses = compute_losses()
+
+            if isinstance(self.schedule_sampler, LossAwareSampler):
+                self.schedule_sampler.update_with_local_losses(
+                    t, losses["loss"].detach()
+                )
+
+            loss = (losses["loss"] * weights).mean()
+            log_loss_dict(
+                self.diffusion, t, {k: v * weights for k, v in losses.items()}
+            )
+            if self.use_fp16:
+                loss_scale = 2 ** self.lg_loss_scale
+                (loss * loss_scale).backward()
+            else:
+                loss.backward()
+
+    def optimize_fp16(self):
+        if any(not th.isfinite(p.grad).all() for p in self.model_params):
+            self.lg_loss_scale -= 1
+            logger.log(f"Found NaN, decreased lg_loss_scale to {self.lg_loss_scale}")
+            return
+
+        model_grads_to_master_grads(self.model_params, self.master_params)
+        self.master_params[0].grad.mul_(1.0 / (2 ** self.lg_loss_scale))
+        self._log_grad_norm()
+        self._anneal_lr()
+        self.opt.step()
+        for rate, params in zip(self.ema_rate, self.ema_params):
+            update_ema(params, self.master_params, rate=rate)
+        master_params_to_model_params(self.model_params, self.master_params)
+        self.lg_loss_scale += self.fp16_scale_growth
+
+    def grad_clip(self):
+        # print('doing gradient clipping')
+        max_grad_norm=self.gradient_clipping #3.0
+        if hasattr(self.opt, "clip_grad_norm"):
+            # Some optimizers (like the sharded optimizer) have a specific way to do gradient clipping
+            self.opt.clip_grad_norm(max_grad_norm)
+        # else:
+        #     assert False
+        # elif hasattr(self.model, "clip_grad_norm_"):
+        #     # Some models (like FullyShardedDDP) have a specific way to do gradient clipping
+        #     self.model.clip_grad_norm_(args.max_grad_norm)
+        else:
+            # Revert to normal clipping otherwise, handling Apex or full precision
+            th.nn.utils.clip_grad_norm_(
+                self.model.parameters(), #amp.master_params(self.opt) if self.use_apex else
+                max_grad_norm,
+            )
+
+    def optimize_normal(self):
+        if self.gradient_clipping > 0:
+            self.grad_clip()
+        self._log_grad_norm()
+        self._anneal_lr()
+        self.opt.step()
+        for rate, params in zip(self.ema_rate, self.ema_params):
+            update_ema(params, self.master_params, rate=rate)
+
+    def _log_grad_norm(self):
+        sqsum = 0.0
+        # cnt = 0
+        for p in self.master_params:
+            # print(cnt, p) ## DEBUG
+            # print(cnt, p.grad)
+            # cnt += 1
+            if p.grad != None:
+                sqsum += (p.grad ** 2).sum().item()
+        logger.logkv_mean("grad_norm", np.sqrt(sqsum))
+
+    def _anneal_lr(self):
+        if not self.learning_steps:
+            return
+        frac_done = (self.step + self.resume_step) / self.learning_steps
+        lr = self.lr * (1 - frac_done)
+        for param_group in self.opt.param_groups:
+            param_group["lr"] = lr
+
+    def log_step(self):
+        logger.logkv("step", self.step + self.resume_step)
+        logger.logkv("samples", (self.step + self.resume_step + 1) * self.global_batch)
+        if self.use_fp16:
+            logger.logkv("lg_loss_scale", self.lg_loss_scale)
+
+    def save(self):
+        def save_checkpoint(rate, params):
+            state_dict = self._master_params_to_state_dict(params)
+            if dist.get_rank() == 0:
+                logger.log(f"saving model {rate}...")
+                if not rate:
+                    filename = f"model{(self.step+self.resume_step):06d}.pt"
+                else:
+                    filename = f"ema_{rate}_{(self.step+self.resume_step):06d}.pt"
+                print('writing to', bf.join(get_blob_logdir(), filename))
+                print('writing to', bf.join(self.checkpoint_path, filename))
+                # with bf.BlobFile(bf.join(get_blob_logdir(), filename), "wb") as f:
+                #     th.save(state_dict, f)
+                with bf.BlobFile(bf.join(self.checkpoint_path, filename), "wb") as f: # DEBUG **
+                    th.save(state_dict, f) # save locally
+                    # pass # save empty
+
+        # save_checkpoint(0, self.master_params)
+        for rate, params in zip(self.ema_rate, self.ema_params):
+            save_checkpoint(rate, params)
+
+        dist.barrier()
+
+    def _master_params_to_state_dict(self, master_params):
+        if self.use_fp16:
+            master_params = unflatten_master_params(
+                list(self.model.parameters()), master_params # DEBUG **
+            )
+        state_dict = self.model.state_dict()
+        for i, (name, _value) in enumerate(self.model.named_parameters()):
+            assert name in state_dict
+            state_dict[name] = master_params[i]
+        return state_dict
+
+    def _state_dict_to_master_params(self, state_dict):
+        params = [state_dict[name] for name, _ in self.model.named_parameters()]
+        if self.use_fp16:
+            return make_master_params(params)
+        else:
+            return params
+
+
+def parse_resume_step_from_filename(filename):
+    """
+    Parse filenames of the form path/to/modelNNNNNN.pt, where NNNNNN is the
+    checkpoint's number of steps.
+    """
+    if filename[-3:] == '.pt':
+        return int(filename[-9:-3])
+    else:
+        return 0
+
+
+def get_blob_logdir():
+    return os.environ.get("DIFFUSION_BLOB_LOGDIR", logger.get_dir())
+
+
+def find_resume_checkpoint():
+    # On your infrastructure, you may want to override this to automatically
+    # discover the latest checkpoint on your blob storage, etc.
+    return None
+
+
+def find_ema_checkpoint(main_checkpoint, step, rate):
+    if main_checkpoint is None:
+        return None
+    filename = f"ema_{rate}_{(step):06d}.pt"
+    path = bf.join(bf.dirname(main_checkpoint), filename)
+    if bf.exists(path):
+        return path
+    return None
+
+
+def log_loss_dict(diffusion, ts, losses):
+    for key, values in losses.items():
+        logger.logkv_mean(key, values.mean().item())
+        # Log the quantiles (four quartiles, in particular).
+        for sub_t, sub_loss in zip(ts.cpu().numpy(), values.detach().cpu().numpy()):
+            quartile = int(4 * sub_t / diffusion.num_timesteps)
+            logger.logkv_mean(f"{key}_q{quartile}", sub_loss)
+
+
+def actual_model_path(model_path):
+    return model_path
+
+
+File: .\tsne.py
+--------------------------------------------------
+Content of .\tsne.py:
+import numpy as np
+import matplotlib.pyplot as plt
+from sklearn.manifold import TSNE
+
+def plot_tsne(embeddings_tags):
+    embeddings, tags = zip(*embeddings_tags)
+    embeddings = [emb.cpu().detach().numpy() for emb in embeddings]
+    tags = np.array(tags)
+    
+    tsne = TSNE(n_components=2, random_state=42)
+    reduced_embeddings = tsne.fit_transform(embeddings)
+    
+    plt.figure(figsize=(10, 10))
+    for tag in set(tags):
+        idxs = np.where(tags == tag)
+        plt.scatter(reduced_embeddings[idxs, 0], reduced_embeddings[idxs, 1], label=tag)
+    
+    plt.legend()
+    plt.savefig('tsne.png')
+
+# Example usage
+import torch
+p=torch.load('wepairs.pt')
+plot_tsne(p)
+
+
+
+File: diffuseq\config.json
+--------------------------------------------------
+Content of diffuseq\config.json:
+{
+  "lr": 0.0001,
+  "batch_size": 2048,
+  "microbatch": 64,
+  "learning_steps": 320000,
+  "log_interval": 20,
+  "save_interval": 40000,
+  "eval_interval": 1000,
+  "ema_rate": "0.9999",
+  "resume_checkpoint": "none",
+  "schedule_sampler": "lossaware",
+  "diffusion_steps": 2000,
+  "noise_schedule": "sqrt",
+  "timestep_respacing": "",
+  "vocab": "bert",
+  "use_plm_init": "no",
+  "vocab_size": 0,
+  "config_name": "huggingface-config",
+  "notes": "folder-notes",
+  "data_dir": "data-dir",
+  "dataset": "dataset-name",
+  "checkpoint_path": "checkpoint-path",
+  "seq_len": 128,
+  "hidden_t_dim": 128,
+  "hidden_dim": 128,
+  "dropout": 0.1,
+  "use_fp16": false,
+  "fp16_scale_growth": 0.001,
+  "seed": 102,
+  "gradient_clipping": -1.0,
+  "weight_decay": 0.0,
+  "learn_sigma": false,
+  "use_kl": false,
+  "predict_xstart": true,
+  "rescale_timesteps": true,
+  "rescale_learned_sigmas": false,
+  "sigma_small": false,
+  "emb_scale_factor": 1.0
+}
+
+
+File: diffuseq\gaussian_diffusion.py
+--------------------------------------------------
+Content of diffuseq\gaussian_diffusion.py:
+"""
+This code started out as a PyTorch port of Ho et al's diffusion models:
+https://github.com/hojonathanho/diffusion/blob/1e0dceb3b3495bbe19116a5e1b3596cd0706c543/diffusion_tf/diffusion_utils_2.py
+
+Docstrings have been added, as well as DDIM sampling and a new collection of beta schedules.
+"""
+
+import enum
+import math
+
+import numpy as np
+import torch as th
+import sys
+sys.path.append('.')
+
+import torch.nn.functional as F
+
+from .utils.nn import mean_flat
+from .utils.losses import normal_kl, discretized_gaussian_log_likelihood
+
+def get_named_beta_schedule(schedule_name, num_diffusion_timesteps):
+    """
+    Get a pre-defined beta schedule for the given name.
+
+    The beta schedule library consists of beta schedules which remain similar
+    in the limit of num_diffusion_timesteps.
+    Beta schedules may be added, but should not be removed or changed once
+    they are committed to maintain backwards compatibility.
+    """
+    if schedule_name == "linear":
+        # Linear schedule from Ho et al, extended to work for any number of
+        # diffusion steps.
+        scale = 1000 / num_diffusion_timesteps
+        beta_start = scale * 0.0001
+        beta_end = scale * 0.02
+        return np.linspace(
+            beta_start, beta_end, num_diffusion_timesteps, dtype=np.float64
+        )
+    elif schedule_name == "cosine":
+        return betas_for_alpha_bar(
+            num_diffusion_timesteps,
+            lambda t: math.cos((t + 0.008) / 1.008 * math.pi / 2) ** 2,
+        )
+    elif schedule_name == 'sqrt':
+        return betas_for_alpha_bar(
+            num_diffusion_timesteps,
+            lambda t: 1-np.sqrt(t + 0.0001),
+        )
+    elif schedule_name == "trunc_cos":
+        return betas_for_alpha_bar_left(
+            num_diffusion_timesteps,
+            lambda t: np.cos((t + 0.1) / 1.1 * np.pi / 2) ** 2,
+        )
+    elif schedule_name == 'trunc_lin':
+        scale = 1000 / num_diffusion_timesteps
+        beta_start = scale * 0.0001 + 0.01
+        beta_end = scale * 0.02 + 0.01
+        return np.linspace(
+            beta_start, beta_end, num_diffusion_timesteps, dtype=np.float64
+        )
+    elif schedule_name == 'pw_lin':
+        scale = 1000 / num_diffusion_timesteps
+        beta_start = scale * 0.0001 + 0.01
+        beta_mid = scale * 0.0001  #scale * 0.02
+        beta_end = scale * 0.02
+        first_part = np.linspace(
+            beta_start, beta_mid, 10, dtype=np.float64
+        )
+        second_part = np.linspace(
+            beta_mid, beta_end, num_diffusion_timesteps - 10 , dtype=np.float64
+        )
+        return np.concatenate(
+            [first_part, second_part]
+        )
+    else:
+        raise NotImplementedError(f"unknown beta schedule: {schedule_name}")
+
+def betas_for_alpha_bar_left(num_diffusion_timesteps, alpha_bar, max_beta=0.999):
+    """
+    Create a beta schedule that discretizes the given alpha_t_bar function, but shifts towards left interval starting from 0
+    which defines the cumulative product of (1-beta) over time from t = [0,1].
+
+    :param num_diffusion_timesteps: the number of betas to produce.
+    :param alpha_bar: a lambda that takes an argument t from 0 to 1 and
+                      produces the cumulative product of (1-beta) up to that
+                      part of the diffusion process.
+    :param max_beta: the maximum beta to use; use values lower than 1 to
+                     prevent singularities.
+    """
+    betas = []
+    betas.append(min(1-alpha_bar(0), max_beta))
+    for i in range(num_diffusion_timesteps-1):
+        t1 = i / num_diffusion_timesteps
+        t2 = (i + 1) / num_diffusion_timesteps
+        betas.append(min(1 - alpha_bar(t2) / alpha_bar(t1), max_beta))
+    return np.array(betas)
+
+def betas_for_alpha_bar(num_diffusion_timesteps, alpha_bar, max_beta=0.999):
+    """
+    Create a beta schedule that discretizes the given alpha_t_bar function,
+    which defines the cumulative product of (1-beta) over time from t = [0,1].
+
+    :param num_diffusion_timesteps: the number of betas to produce.
+    :param alpha_bar: a lambda that takes an argument t from 0 to 1 and
+                      produces the cumulative product of (1-beta) up to that
+                      part of the diffusion process.
+    :param max_beta: the maximum beta to use; use values lower than 1 to
+                     prevent singularities.
+    """
+    betas = []
+    for i in range(num_diffusion_timesteps):
+        t1 = i / num_diffusion_timesteps
+        t2 = (i + 1) / num_diffusion_timesteps
+        betas.append(min(1 - alpha_bar(t2) / alpha_bar(t1), max_beta))
+    return np.array(betas)
+
+class GaussianDiffusion:
+    """
+    Utilities for training and sampling diffusion models.
+
+    Ported directly from here, and then adapted over time to further experimentation.
+    https://github.com/hojonathanho/diffusion/blob/1e0dceb3b3495bbe19116a5e1b3596cd0706c543/diffusion_tf/diffusion_utils_2.py#L42
+
+    :param betas: a 1-D numpy array of betas for each diffusion timestep,
+                  starting at T and going to 1.
+    :param predict_xstart: the model outputs to predict x_0, else to predict eps.
+    :param learn_sigmas: the model outputs to predict sigma or not. Default: False
+    :param rescale_learned_sigmas, sigma_small: details setting of learned sigmas
+    :param rescale_timesteps: if True, pass floating point timesteps into the
+                              model so that they are always scaled like in the
+                              original paper (0 to 1000).
+    """
+
+    def __init__(
+        self,
+        *,
+        betas,
+        predict_xstart,
+        rescale_learned_sigmas,
+        learn_sigmas,
+        sigma_small,
+        use_kl,
+        rescale_timesteps=False,
+    ):
+        self.rescale_timesteps = rescale_timesteps
+        self.predict_xstart = predict_xstart
+        self.rescale_learned_sigmas = rescale_learned_sigmas
+        self.learn_sigmas = learn_sigmas
+        self.sigma_small = sigma_small
+        self.use_kl = use_kl
+
+        # Use float64 for accuracy.
+        betas = np.array(betas, dtype=np.float64)
+        self.betas = betas
+        assert len(betas.shape) == 1, "betas must be 1-D"
+        assert (betas > 0).all() and (betas <= 1).all()
+
+        self.num_timesteps = int(betas.shape[0])
+
+        alphas = 1.0 - betas
+        self.alphas_cumprod = np.cumprod(alphas, axis=0)
+        self.alphas_cumprod_prev = np.append(1.0, self.alphas_cumprod[:-1])
+        self.alphas_cumprod_next = np.append(self.alphas_cumprod[1:], 0.0)
+        assert self.alphas_cumprod_prev.shape == (self.num_timesteps,)
+
+        # calculations for diffusion q(x_t | x_{t-1}) and others
+        self.sqrt_alphas_cumprod = np.sqrt(self.alphas_cumprod)
+        self.sqrt_one_minus_alphas_cumprod = np.sqrt(1.0 - self.alphas_cumprod)
+        self.log_one_minus_alphas_cumprod = np.log(1.0 - self.alphas_cumprod)
+        self.sqrt_recip_alphas_cumprod = np.sqrt(1.0 / self.alphas_cumprod)
+        self.sqrt_recipm1_alphas_cumprod = np.sqrt(1.0 / self.alphas_cumprod - 1)
+
+        # calculations for posterior q(x_{t-1} | x_t, x_0)
+        self.posterior_variance = (
+            betas * (1.0 - self.alphas_cumprod_prev) / (1.0 - self.alphas_cumprod)
+        )
+        # log calculation clipped because the posterior variance is 0 at the
+        # beginning of the diffusion chain.
+        self.posterior_log_variance_clipped = np.log(
+            np.append(self.posterior_variance[1], self.posterior_variance[1:])
+        )
+        self.posterior_mean_coef1 = (
+            betas * np.sqrt(self.alphas_cumprod_prev) / (1.0 - self.alphas_cumprod)
+        )
+        self.posterior_mean_coef2 = (
+            (1.0 - self.alphas_cumprod_prev)
+            * np.sqrt(alphas)
+            / (1.0 - self.alphas_cumprod)
+        )
+
+        self.mapping_func = None # implement in train main()
+        self.add_mask_noise = False # TODO
+
+    def training_losses(self, model, *args, **kwargs):
+        self.model = model
+        return self.training_losses_seq2seq(model, *args, **kwargs)
+
+    def _predict_xstart_from_eps(self, x_t, t, eps):
+        assert x_t.shape == eps.shape
+        return (
+            _extract_into_tensor(self.sqrt_recip_alphas_cumprod, t, x_t.shape) * x_t
+            - _extract_into_tensor(self.sqrt_recipm1_alphas_cumprod, t, x_t.shape) * eps
+        )
+
+    def _predict_eps_from_xstart(self, x_t, t, pred_xstart):
+        return (
+            _extract_into_tensor(self.sqrt_recip_alphas_cumprod, t, x_t.shape) * x_t
+            - pred_xstart
+        ) / _extract_into_tensor(self.sqrt_recipm1_alphas_cumprod, t, x_t.shape)
+
+    def _scale_timesteps(self, t):
+        if self.rescale_timesteps:
+            return t.float() * (1000.0 / self.num_timesteps)
+        return t
+
+    def q_mean_variance(self, x_start, t):
+        """
+        Get the distribution q(x_t | x_0).
+
+        :param x_start: the [N x C x ...] tensor of noiseless inputs.
+        :param t: the number of diffusion steps (minus 1). Here, 0 means one step.
+        :return: A tuple (mean, variance, log_variance), all of x_start's shape.
+        """
+        mean = (
+            _extract_into_tensor(self.sqrt_alphas_cumprod, t, x_start.shape) * x_start
+        )
+        variance = _extract_into_tensor(1.0 - self.alphas_cumprod, t, x_start.shape)
+        log_variance = _extract_into_tensor(
+            self.log_one_minus_alphas_cumprod, t, x_start.shape
+        )
+        return mean, variance, log_variance
+
+    def q_sample(self, x_start, t, noise=None, mask=None):
+        """
+        Diffuse the data for a given number of diffusion steps.
+
+        In other words, sample from q(x_t | x_0).
+
+        :param x_start: the initial data batch.
+        :param t: the number of diffusion steps (minus 1). Here, 0 means one step.
+        :param noise: if specified, the split-out normal noise.
+        :param mask: anchoring masked position
+        :return: A noisy version of x_start.
+        """
+        if noise is None:
+            noise = th.randn_like(x_start)
+
+        assert noise.shape == x_start.shape
+        x_t = (
+            _extract_into_tensor(self.sqrt_alphas_cumprod, t, x_start.shape) * x_start
+            + _extract_into_tensor(self.sqrt_one_minus_alphas_cumprod, t, x_start.shape)
+            * noise
+        )
+
+        if mask == None:
+            return x_t
+        else:
+            mask = th.broadcast_to(mask.unsqueeze(dim=-1), x_start.shape)
+            return th.where(mask==0, x_start, x_t)
+
+    def q_posterior_mean_variance(self, x_start, x_t, t):
+        """
+        Compute the mean and variance of the diffusion posterior: 
+            q(x_{t-1} | x_t, x_0)
+
+        """
+        assert x_start.shape == x_t.shape
+        posterior_mean = (
+            _extract_into_tensor(self.posterior_mean_coef1, t, x_t.shape) * x_start
+            + _extract_into_tensor(self.posterior_mean_coef2, t, x_t.shape) * x_t
+        )
+        posterior_variance = _extract_into_tensor(self.posterior_variance, t, x_t.shape)
+        posterior_log_variance_clipped = _extract_into_tensor(
+            self.posterior_log_variance_clipped, t, x_t.shape
+        )
+        assert (
+            posterior_mean.shape[0]
+            == posterior_variance.shape[0]
+            == posterior_log_variance_clipped.shape[0]
+            == x_start.shape[0]
+        )
+        return posterior_mean, posterior_variance, posterior_log_variance_clipped
+
+    def p_mean_variance(
+        self, model, x, t, clip_denoised=True, denoised_fn=None, model_kwargs=None
+    ):
+        """
+        Apply the model to get p(x_{t-1} | x_t), as well as a prediction of
+        the initial x, x_0.
+
+        :param model: the model, which takes a signal and a batch of timesteps
+                      as input.
+        :param x: the [N x C x ...] tensor at time t.
+        :param t: a 1-D Tensor of timesteps.
+        :param clip_denoised: if True, clip the denoised signal into [-1, 1].
+        :param denoised_fn: if not None, a function which applies to the
+            x_start prediction before it is used to sample. Applies before
+            clip_denoised.
+        :param model_kwargs: if not None, a dict of extra keyword arguments to
+            pass to the model. This can be used for conditioning.
+        :return: a dict with the following keys:
+                 - 'mean': the model mean output.
+                 - 'variance': the model variance output.
+                 - 'log_variance': the log of 'variance'.
+                 - 'pred_xstart': the prediction for x_0.
+        """
+        if model_kwargs is None:
+            model_kwargs = {}
+
+        B, C = x.size(0), x.size(-1)
+        assert t.shape == (B,)
+        # print(x.shape)
+        model_output = model(x, self._scale_timesteps(t), **model_kwargs)
+        
+        # for fixedlarge, we set the initial (log-)variance like so
+        # to get a better decoder log likelihood.
+        model_variance = np.append(self.posterior_variance[1], self.betas[1:])
+        model_log_variance = np.log(np.append(self.posterior_variance[1], self.betas[1:]))
+        
+        model_variance = _extract_into_tensor(model_variance, t, x.shape)
+        model_log_variance = _extract_into_tensor(model_log_variance, t, x.shape)
+
+        def process_xstart(x):
+            if denoised_fn is not None:
+                # print(denoised_fn)
+                x = denoised_fn(x, t)
+            if clip_denoised:
+                return x.clamp(-1, 1)
+            return x
+
+        if self.predict_xstart:
+            pred_xstart = process_xstart(model_output)
+        else:
+            ### model is used to predict eps
+            pred_xstart = process_xstart(
+                self._predict_xstart_from_eps(x_t=x, t=t, eps=model_output)
+            )
+
+        model_mean, _, _ = self.q_posterior_mean_variance(
+            x_start=pred_xstart, x_t=x, t=t
+        )
+
+        assert (
+            model_mean.shape == model_log_variance.shape == pred_xstart.shape == x.shape
+        )
+        return {
+            "mean": model_mean,
+            "variance": model_variance,
+            "log_variance": model_log_variance,
+            "pred_xstart": pred_xstart,
+        }
+
+    def p_sample(
+        self, model, x, t, clip_denoised=True, denoised_fn=None, model_kwargs=None,
+            top_p=None, mask=None, x_start=None,
+    ):
+        """
+        Sample x_{t-1} from the model at the given timestep.
+
+        :param model: the model to sample from.
+        :param x: the current tensor at x_{t-1}.
+        :param t: the value of t, starting at 0 for the first diffusion step.
+        :param clip_denoised: if True, clip the x_start prediction to [-1, 1].
+        :param denoised_fn: if not None, a function which applies to the
+            x_start prediction before it is used to sample.
+        :param mask: anchoring masked position to x_start
+        :param model_kwargs: if not None, a dict of extra keyword arguments to
+            pass to the model. This can be used for conditioning.
+        :return: a dict containing the following keys:
+                 - 'sample': a random sample from the model.
+                 - 'pred_xstart': a prediction of x_0.
+        """
+        out = self.p_mean_variance(
+            model,
+            x,
+            t,
+            clip_denoised=clip_denoised,
+            denoised_fn=denoised_fn,
+            model_kwargs=model_kwargs,
+        )
+        if top_p is not None and top_p > 0:
+            # print('top_p sampling')
+            noise = th.randn_like(x)
+            replace_mask = th.abs(noise) > top_p
+            while replace_mask.any():
+                noise[replace_mask] = th.randn_like(noise[replace_mask])
+                replace_mask = th.abs(noise) > top_p
+            assert (th.abs(noise) <= top_p).all()
+
+        else:
+            noise = th.randn_like(x)
+
+        nonzero_mask = (
+            (t != 0).float().view(-1, *([1] * (len(x.shape) - 1)))
+        )  # no noise when t == 0
+        sample = out["mean"] + nonzero_mask * th.exp(0.5 * out["log_variance"]) * noise
+        if mask == None:
+            pass
+        else:
+            sample = th.where(mask==0, x_start, sample)
+
+        return {
+            "sample": sample, 
+            "pred_xstart": out["pred_xstart"],
+            "greedy_mean": out["mean"], 
+            "out": out
+        }
+
+    
+    def p_sample_loop(
+        self,
+        model,
+        shape,
+        noise=None,
+        clip_denoised=True,
+        denoised_fn=None,
+        model_kwargs=None,
+        device=None,
+        progress=False,
+        top_p=None,
+        clamp_step=None,
+        clamp_first=None,
+        mask=None,
+        x_start=None,
+        gap=1,
+    ):
+        """
+        Generate samples from the model.
+
+        :param model: the model module.
+        :param shape: the shape of the samples, (N, C, H, W).
+        :param noise: if specified, the noise from the encoder to sample.
+                      Should be of the same shape as `shape`.
+        :param clip_denoised: if True, clip x_start predictions to [-1, 1].
+        :param denoised_fn: if not None, a function which applies to the
+            x_start prediction before it is used to sample.
+        :param mask: anchoring masked position to x_start
+        :param clamp_step: in clamp_first mode, choose end clamp step, otherwise starting clamp step
+        :param clamp_first: bool, clamp_first mode
+        :param model_kwargs: if not None, a dict of extra keyword arguments to
+            pass to the model. This can be used for conditioning.
+        :param device: if specified, the device to create the samples on.
+                       If not specified, use a model parameter's device.
+        :param progress: if True, show a tqdm progress bar.
+        :return: a non-differentiable batch of samples.
+        """
+        final = []
+        for sample in self.p_sample_loop_progressive(
+            model,
+            shape,
+            noise=noise,
+            clip_denoised=clip_denoised,
+            denoised_fn=denoised_fn,
+            model_kwargs=model_kwargs,
+            device=device,
+            progress=progress,
+            top_p=top_p,
+            clamp_step=clamp_step,
+            clamp_first=clamp_first,
+            mask=mask,
+            x_start=x_start
+        ):
+            final.append(sample['sample'])
+        return final
+
+    def p_sample_loop_progressive(
+        self,
+        model,
+        shape,
+        noise=None,
+        clip_denoised=True,
+        denoised_fn=None,
+        model_kwargs=None,
+        device=None,
+        progress=False,
+        top_p=None,
+        clamp_step=None,
+        clamp_first=None,
+        mask=None,
+        x_start=None,
+    ):
+        """
+        Generate samples from the model and yield intermediate samples from
+        each timestep of diffusion.
+
+        Arguments are the same as p_sample_loop().
+        Returns a generator over dicts, where each dict is the return value of
+        p_sample().
+        """
+        if device is None:
+            device = next(model.parameters()).device
+        assert isinstance(shape, (tuple, list))
+        if noise is not None: # custom your the start point of x_0
+            sample_x = noise
+        else:
+            sample_x = th.randn(*shape, device=device)
+        indices = list(range(self.num_timesteps))[::-1]
+
+        if progress:
+            # Lazy import so that we don't depend on tqdm.
+            from tqdm.auto import tqdm
+            indices = tqdm(indices)
+
+        for i in indices: # from T to 0
+            t = th.tensor([i] * shape[0], device=device)
+            if not clamp_first:
+                if i > clamp_step:
+                    denoised_fn_cur = None
+                else:
+                    denoised_fn_cur = denoised_fn
+            else:
+                if i >= clamp_step:
+                    denoised_fn_cur = denoised_fn
+                else:
+                    denoised_fn_cur = None
+            with th.no_grad():
+                out = self.p_sample(
+                    model,
+                    sample_x,
+                    t,
+                    clip_denoised=clip_denoised,
+                    denoised_fn=denoised_fn_cur,
+                    model_kwargs=model_kwargs,
+                    top_p=top_p,
+                    mask=mask,
+                    x_start=x_start
+                )
+                yield out
+                sample_x = out["sample"]
+
+
+    def _get_x_start(self, x_start_mean, std):
+        '''
+        Word embedding projection from {Emb(w)} to {x_0}
+        :param x_start_mean: word embedding
+        :return: x_0
+        '''
+        noise = th.randn_like(x_start_mean)
+        assert noise.shape == x_start_mean.shape
+        # print(x_start_mean.device, noise.device)
+        return (
+             x_start_mean + std * noise
+        )
+
+    def _token_discrete_loss(self, x_t, get_logits, input_ids, mask=None, truncate=False, t=None):
+        '''
+        the loss of -log p(w|z_0)
+        :param x_start_mean: word embedding
+        :return: x_0
+        '''
+        reshaped_x_t = x_t
+        logits = get_logits(reshaped_x_t)  # bsz, seqlen, vocab
+        # print(logits.shape)
+        loss_fct = th.nn.CrossEntropyLoss(reduction='none')
+        decoder_nll = loss_fct(logits.view(-1, logits.size(-1)), input_ids.view(-1)).view(input_ids.shape)
+        if mask != None:
+            decoder_nll *= mask
+        # print(decoder_nll.shape)
+        if mask != None:
+            decoder_nll = decoder_nll.sum(dim=-1)/mask.sum(dim=-1)
+        else:
+            decoder_nll = decoder_nll.mean(dim=-1)
+
+        return decoder_nll
+
+    def _x0_helper(self, model_output, x, t):
+
+        if self.predict_xstart:
+            pred_xstart = model_output
+            pred_prev, _, _ = self.q_posterior_mean_variance(
+                x_start=pred_xstart, x_t=x, t=t
+            )
+
+        else: # predict eps
+            pred_xstart = self._predict_xstart_from_eps(x_t=x, t=t, eps=model_output)
+        
+            pred_prev, _, _ = self.q_posterior_mean_variance(
+                x_start=pred_xstart, x_t=x, t=t
+            )
+
+        return {'pred_xprev':pred_prev, 'pred_xstart':pred_xstart}
+
+    def training_losses_seq2seq(self, model, x_start, t, model_kwargs=None, noise=None):
+        """
+        Compute training losses for a single timestep.
+
+        :param model: the model to evaluate loss on.
+        :param x_start: the [N x C x ...] tensor of inputs. # not used unless fixing the input embeddings
+        :param t: a batch of timestep indices.
+        :param model_kwargs: if not None, a dict of extra keyword arguments to
+            pass to the model. This can be used for conditioning.
+        :param noise: if specified, the specific Gaussian noise to try to remove.
+        :return: a dict with the key "loss" containing a tensor of shape [N].
+                 Some mean or variance settings may also have other keys.
+        """
+        x_start_fix = x_start # save the orignal x_0
+        assert 'input_ids' in model_kwargs
+        input_ids_x = model_kwargs.pop('input_ids').to(t.device)
+        input_ids_mask = model_kwargs.pop('input_mask').to(t.device)
+        x_start_mean = model.model.module.get_embeds(input_ids_x)
+        
+        std = _extract_into_tensor(self.sqrt_one_minus_alphas_cumprod,
+                                   th.tensor([0]).to(x_start_mean.device),
+                                   x_start_mean.shape)
+        # print(std.shape, )
+        # x_start_log_var = 2 * th.log(std)
+        x_start = self._get_x_start(x_start_mean, std)
+        # print(x_start_mean.shape, x_start.shape)
+        if noise is None:
+            noise = th.randn_like(x_start)
+
+        x_t = self.q_sample(x_start, t, noise=noise, mask=input_ids_mask) # reparametrization trick.
+
+        get_logits = model.model.module.get_logits
+
+        terms = {}
+
+        target = x_start_mean
+        model_output = model(x_t, self._scale_timesteps(t), **model_kwargs)
+        assert model_output.shape == target.shape == x_start.shape
+        terms["mse"] = mean_flat((target - model_output) ** 2)
+
+        model_out_x_start = self._x0_helper(model_output, x_t, t)['pred_xstart'] # predicted_xstart = model_output
+        t0_mask = (t == 0)
+        t0_loss = mean_flat((x_start_mean - model_out_x_start) ** 2)
+        terms["mse"] = th.where(t0_mask, t0_loss, terms["mse"])
+
+        # tT_mask = (t == self.num_timesteps - 1)
+        out_mean, _, _ = self.q_mean_variance(x_start, th.LongTensor([self.num_timesteps - 1]).to(x_start.device))
+        tT_loss =  mean_flat(out_mean ** 2)
+
+        decoder_nll = self._token_discrete_loss(x_start, get_logits, input_ids_x) # embedding regularization
+        terms["nll"] = self._token_discrete_loss(model_out_x_start, get_logits, input_ids_x, mask=input_ids_mask, truncate=True, t=t) # x_0->model_out_x_start
+        # assert (model.lm_head.weight == model.word_embedding.weight).all()
+
+        terms["loss"] = terms["mse"]+1*terms['nll']+0.0001*tT_loss
+
+        return terms
+
+    def ddim_sample(
+        self,
+        model,
+        x,
+        t,
+        clip_denoised=True,
+        denoised_fn=None,
+        model_kwargs=None,
+        eta=0.0,
+        langevin_fn=None,
+        mask=None,
+        x_start=None
+    ):
+        """
+        Sample x_{t-1} from the model using DDIM.
+
+        Same usage as p_sample().
+        """
+        out = self.p_mean_variance(
+            model,
+            x,
+            t,
+            clip_denoised=clip_denoised,
+            denoised_fn=denoised_fn,
+            model_kwargs=model_kwargs,
+        )
+        # Usually our model outputs epsilon, but we re-derive it
+        # in case we used x_start or x_prev prediction.
+        eps = self._predict_eps_from_xstart(x, t, out["pred_xstart"])
+        alpha_bar = _extract_into_tensor(self.alphas_cumprod, t, x.shape)
+        alpha_bar_prev = _extract_into_tensor(self.alphas_cumprod_prev, t, x.shape)
+        sigma = (
+            eta
+            * th.sqrt((1 - alpha_bar_prev) / (1 - alpha_bar))
+            * th.sqrt(1 - alpha_bar / alpha_bar_prev)
+        )
+        # Equation 12.
+        noise = th.randn_like(x)
+        mean_pred = (
+            out["pred_xstart"] * th.sqrt(alpha_bar_prev)
+            + th.sqrt(1 - alpha_bar_prev - sigma ** 2) * eps
+        )
+        nonzero_mask = (
+            (t != 0).float().view(-1, *([1] * (len(x.shape) - 1)))
+        )  # no noise when t == 0
+        # print(sigma.mean())
+        sample = mean_pred + nonzero_mask * sigma * noise
+        if langevin_fn:
+            print(t.shape)
+            sample=langevin_fn(sample, mean_pred, sigma, self.alphas_cumprod_prev[t[0]], t, x)
+        
+        if mask == None:
+            pass
+        else:
+            sample = th.where(mask==0, x_start, sample)
+        
+        return {"sample": sample, "pred_xstart": out["pred_xstart"]}
+
+    def ddim_reverse_sample(
+        self,
+        model,
+        x,
+        t,
+        clip_denoised=True,
+        denoised_fn=None,
+        model_kwargs=None,
+        eta=0.0,
+    ):
+        """
+        Sample x_{t+1} from the model using DDIM reverse ODE.
+        """
+        assert eta == 0.0, "Reverse ODE only for deterministic path"
+        out = self.p_mean_variance(
+            model,
+            x,
+            t,
+            clip_denoised=clip_denoised,
+            denoised_fn=denoised_fn,
+            model_kwargs=model_kwargs,
+        )
+        # Usually our model outputs epsilon, but we re-derive it
+        # in case we used x_start or x_prev prediction.
+        eps = (
+            _extract_into_tensor(self.sqrt_recip_alphas_cumprod, t, x.shape) * x
+            - out["pred_xstart"]
+        ) / _extract_into_tensor(self.sqrt_recipm1_alphas_cumprod, t, x.shape)
+        alpha_bar_next = _extract_into_tensor(self.alphas_cumprod_next, t, x.shape)
+
+        # Equation 12. reversed
+        mean_pred = (
+            out["pred_xstart"] * th.sqrt(alpha_bar_next)
+            + th.sqrt(1 - alpha_bar_next) * eps
+        )
+
+        return {"sample": mean_pred, "pred_xstart": out["pred_xstart"]}
+
+    def ddim_sample_loop(
+        self,
+        model,
+        shape,
+        noise=None,
+        clip_denoised=True,
+        denoised_fn=None,
+        model_kwargs=None,
+        device=None,
+        progress=False,
+        top_p=None,
+        clamp_step=None,
+        clamp_first=None,
+        mask=None,
+        x_start=None,
+        gap=1,
+    ):
+        """
+        Generate samples from the model using DDIM.
+        :param gap: compute ddim sampling for each {gap} step
+
+        Same usage as p_sample_loop().
+        """
+        final = []
+        for sample in self.ddim_sample_loop_progressive(
+            model,
+            shape,
+            noise=noise,
+            clip_denoised=clip_denoised,
+            denoised_fn=denoised_fn,
+            model_kwargs=model_kwargs,
+            device=device,
+            progress=progress,
+            mask=mask,
+            x_start=x_start,
+            gap = gap
+        ):
+            final.append(sample['sample'])
+        return final
+
+    def ddim_sample_loop_progressive(
+        self,
+        model,
+        shape,
+        noise=None,
+        clip_denoised=True,
+        denoised_fn=None,
+        model_kwargs=None,
+        device=None,
+        progress=False,
+        eta=0.0,
+        langevin_fn=None,
+        mask=None,
+        x_start=None,
+        gap=1
+    ):
+        """
+        Use DDIM to sample from the model and yield intermediate samples from
+        each timestep of DDIM.
+
+        Same usage as p_sample_loop_progressive().
+        """
+        if device is None:
+            device = next(model.parameters()).device
+        assert isinstance(shape, (tuple, list))
+        if noise is not None:
+            sample_x = noise
+        else:
+            sample_x = th.randn(*shape, device=device)
+        indices = list(range(self.num_timesteps))[::-1][::gap]
+
+        if progress:
+            # Lazy import so that we don't depend on tqdm.
+            from tqdm.auto import tqdm
+
+            indices = tqdm(indices)
+
+        for i in indices:
+            #print(shape)
+            #print(sample_x.size())
+            t = th.tensor([i] * shape[0], device=device)
+            #print(t.size())
+            #print(i)
+            with th.no_grad():
+                out = self.ddim_sample(
+                    model,
+                    sample_x,
+                    t,
+                    clip_denoised=clip_denoised,
+                    denoised_fn=denoised_fn,
+                    model_kwargs=model_kwargs,
+                    mask=mask,
+                    x_start=x_start
+                )
+                yield out
+                sample_x = out["sample"]
+
+def _extract_into_tensor(arr, timesteps, broadcast_shape):
+    """
+    Extract values from a 1-D numpy array for a batch of indices.
+
+    :param arr: the 1-D numpy array.
+    :param timesteps: a tensor of indices into the array to extract.
+    :param broadcast_shape: a larger shape of K dimensions with the batch
+                            dimension equal to the length of timesteps.
+    :return: a tensor of shape [batch_size, 1, ...] where the shape has K dims.
+    """
+    res = th.from_numpy(arr).to(device=timesteps.device)[timesteps].float()
+    while len(res.shape) < len(broadcast_shape):
+        res = res[..., None]
+    return res.expand(broadcast_shape)
+
+
+def space_timesteps(num_timesteps, section_counts):
+    """
+    Create a list of timesteps to usRuntimeError: Expected to have finished reduction in the prior iteration before starting a new one. Thie from an original diffusion process,
+    given the number of timesteps we want to take from equally-sized portions
+    of the original process.
+
+    For example, if there's 300 timesteps and the section counts are [10,15,20]
+    then the first 100 timesteps are strided to be 10 timesteps, the second 100
+    are strided to be 15 timesteps, and the final 100 are strided to be 20.
+
+    If the stride is a string starting with "ddim", then the fixed striding
+    from the DDIM paper is used, and only one section is allowed.
+
+    :param num_timesteps: the number of diffusion steps in the original
+                          process to divide up.
+    :param section_counts: either a list of numbers, or a string containing
+                           comma-separated numbers, indicating the step count
+                           per section. As a special case, use "ddimN" where N
+                           is a number of steps to use the striding from the
+                           DDIM paper.
+    :return: a set of diffusion steps from the original process to use.
+    """
+    if isinstance(section_counts, str):
+        if section_counts.startswith("ddim"):
+            desired_count = int(section_counts[len("ddim") :])
+            for i in range(1, num_timesteps):
+                if len(range(0, num_timesteps, i)) == desired_count:
+                    return set(range(0, num_timesteps, i))
+            raise ValueError(
+                f"cannot create exactly {num_timesteps} steps with an integer stride"
+            )
+        section_counts = [int(x) for x in section_counts.split(",")]
+    size_per = num_timesteps // len(section_counts)
+    extra = num_timesteps % len(section_counts)
+    start_idx = 0
+    all_steps = []
+    for i, section_count in enumerate(section_counts):
+        size = size_per + (1 if i < extra else 0)
+        if size < section_count:
+            raise ValueError(
+                f"cannot divide section of {size} steps into {section_count}"
+            )
+        if section_count <= 1:
+            frac_stride = 1
+        else:
+            frac_stride = (size - 1) / (section_count - 1)
+        cur_idx = 0.0
+        taken_steps = []
+        for _ in range(section_count):
+            taken_steps.append(start_idx + round(cur_idx))
+            cur_idx += frac_stride
+        all_steps += taken_steps
+        start_idx += size
+    return set(all_steps)
+
+
+class SpacedDiffusion(GaussianDiffusion):
+    """
+    A diffusion process which can skip steps in a base diffusion process.
+
+    :param use_timesteps: a collection (sequence or set) of timesteps from the
+                          original diffusion process to retain.
+    :param kwargs: the kwargs to create the base diffusion process.
+    """
+
+    def __init__(self, use_timesteps, **kwargs):
+        self.use_timesteps = set(use_timesteps)
+        self.timestep_map = []
+        self.original_num_steps = len(kwargs["betas"])
+
+        # print(kwargs.keys())
+        base_diffusion = GaussianDiffusion(**kwargs)  # pylint: disable=missing-kwoa
+        last_alpha_cumprod = 1.0
+        new_betas = []
+        for i, alpha_cumprod in enumerate(base_diffusion.alphas_cumprod):
+            if i in self.use_timesteps:
+                new_betas.append(1 - alpha_cumprod / last_alpha_cumprod)
+                last_alpha_cumprod = alpha_cumprod
+                self.timestep_map.append(i)
+        kwargs["betas"] = np.array(new_betas)
+        super().__init__(**kwargs)
+
+    def p_mean_variance(
+        self, model, *args, **kwargs
+    ):  # pylint: disable=signature-differs
+        # print('called p_mean_var')
+        return super().p_mean_variance(self._wrap_model(model), *args, **kwargs)
+
+    def training_losses(
+        self, model, *args, **kwargs
+    ):  # pylint: disable=signature-differs
+        # print('called training_losses')
+        return super().training_losses(self._wrap_model(model), *args, **kwargs)
+
+    def _wrap_model(self, model):
+        if isinstance(model, _WrappedModel):
+            return model
+        return _WrappedModel(
+            model, self.timestep_map, self.rescale_timesteps, self.original_num_steps
+        )
+
+    def _scale_timesteps(self, t):
+        # Scaling is done by the wrapped model.
+        return t
+
+
+class _WrappedModel:
+    def __init__(self, model, timestep_map, rescale_timesteps, original_num_steps):
+        self.model = model
+        self.timestep_map = timestep_map
+        self.rescale_timesteps = rescale_timesteps
+        self.original_num_steps = original_num_steps
+
+    def __call__(self, x, ts, **kwargs):
+        # print(ts)
+        map_tensor = th.tensor(self.timestep_map, device=ts.device, dtype=ts.dtype)
+        new_ts = map_tensor[ts]
+        # print(new_ts)
+        if self.rescale_timesteps:
+            new_ts = new_ts.float() * (1000.0 / self.original_num_steps)
+        # temp = self.model(x, new_ts, **kwargs)
+        # print(temp.shape)
+        # return temp
+        # print(new_ts)
+        return self.model(x, new_ts, **kwargs)
+
+
+File: diffuseq\rounding.py
+--------------------------------------------------
+Content of diffuseq\rounding.py:
+import torch
+# bert results
+from transformers import AutoModelForCausalLM, AutoConfig, AutoTokenizer, default_data_collator, GPT2TokenizerFast
+import sys, yaml, os
+import json
+
+import numpy as np
+
+def get_knn(model_emb, text_emb, dist='cos'):
+    if dist == 'cos':
+        adjacency = model_emb @ text_emb.transpose(1, 0).to(model_emb.device)
+    elif dist == 'l2':
+        adjacency = model_emb.unsqueeze(1).expand(-1, text_emb.size(0), -1) - text_emb.unsqueeze(0).expand(
+            model_emb.size(0), -1, -1)
+        adjacency = -torch.norm(adjacency, dim=-1)
+    topk_out = torch.topk(adjacency, k=6, dim=0)
+    return topk_out.values, topk_out.indices
+
+def get_efficient_knn(model_emb, text_emb):
+    emb_norm = (model_emb**2).sum(-1).view(-1, 1) # vocab
+    text_emb_t = torch.transpose(text_emb.view(-1, text_emb.size(-1)), 0, 1) # d, bsz*seqlen
+    arr_norm = (text_emb ** 2).sum(-1).view(-1, 1) # bsz*seqlen, 1
+    # print(emb_norm.shape, arr_norm.shape)
+    dist = emb_norm + arr_norm.transpose(0, 1) - 2.0 * torch.mm(model_emb, text_emb_t) # (vocab, d) x (d, bsz*seqlen)
+    dist = torch.clamp(dist, 0.0, np.inf)
+    # print(dist.shape)
+    topk_out = torch.topk(-dist, k=1, dim=0)
+    return topk_out.values, topk_out.indices
+
+def rounding_func(text_emb_lst, model, tokenizer, emb_scale_factor=1.0):
+    decoded_out_lst = []
+    
+    model_emb = model.weight  # input_embs
+    down_proj_emb2 = None
+
+    dist = 'l2'
+    
+    for text_emb in text_emb_lst:
+        import torch
+        text_emb = torch.tensor(text_emb)
+        # print(text_emb.shape)
+        if len(text_emb.shape) > 2:
+            text_emb = text_emb.view(-1, text_emb.size(-1))
+        else:
+            text_emb = text_emb
+        val, indices = get_knn((down_proj_emb2 if dist == 'cos' else model_emb),
+                                text_emb.to(model_emb.device), dist=dist)
+    
+        decoded_out_lst.append(tokenizer.decode_token(indices[0]))
+
+    return decoded_out_lst
+
+def compute_logp(args, model, x, input_ids):
+    word_emb = model.weight
+    sigma = 0.1
+    if args.model_arch == '1d-unet':
+        x = x.permute(0, 2, 1)
+
+    bsz, seqlen, dim = x.shape
+
+    x_flat = x.reshape(-1, x.size(-1)).unsqueeze(0)  # 1, bsz*sample*seqlen, dim
+    word_emb_flat = word_emb.unsqueeze(1)  # vocab, 1,  dim
+    diff = (x_flat - word_emb_flat) ** 2  # vocab, seqlen, dim
+
+    logp_expanded = -diff.sum(dim=-1) / (2 * sigma ** 2)  # vocab, seqlen
+    logp_expanded = logp_expanded.permute((1, 0))
+
+    ce = torch.nn.CrossEntropyLoss(reduction='none')
+    loss = ce(logp_expanded, input_ids.view(-1)).view(bsz, seqlen)
+
+    return loss
+
+def get_weights(model, args):
+    if hasattr(model, 'transformer'):
+        input_embs = model.transformer.wte  # input_embs
+        down_proj = model.down_proj
+        model_emb = down_proj(input_embs.weight)
+        print(model_emb.shape)
+        model = torch.nn.Embedding(model_emb.size(0), model_emb.size(1))
+        print(args.emb_scale_factor)
+        model.weight.data = model_emb * args.emb_scale_factor
+
+    elif hasattr(model, 'weight'):
+        pass
+    else:
+        assert NotImplementedError
+        
+    model.weight.requires_grad = False
+    return model
+
+def denoised_fn_round(args, model, text_emb, t):
+    # print(text_emb.shape) # bsz, seqlen, dim
+    model_emb = model.weight  # input_embs
+    # print(t)
+    old_shape = text_emb.shape
+    old_device = text_emb.device
+
+    if len(text_emb.shape) > 2:
+        text_emb = text_emb.reshape(-1, text_emb.size(-1))
+    else:
+        text_emb = text_emb
+    # val, indices = get_knn(model_emb, text_emb.to(model_emb.device), dist=dist)
+    val, indices = get_efficient_knn(model_emb, text_emb.to(model_emb.device))
+    rounded_tokens = indices[0]
+    # print(rounded_tokens.shape)
+    new_embeds = model(rounded_tokens).view(old_shape).to(old_device)
+
+    return new_embeds
+
+File: diffuseq\step_sample.py
+--------------------------------------------------
+Content of diffuseq\step_sample.py:
+from abc import ABC, abstractmethod
+
+import numpy as np
+import torch as th
+import torch.distributed as dist
+
+
+def create_named_schedule_sampler(name, diffusion):
+    """
+    Create a ScheduleSampler from a library of pre-defined samplers.
+
+    :param name: the name of the sampler.
+    :param diffusion: the diffusion object to sample for.
+    """
+    if name == "uniform":
+        return UniformSampler(diffusion)
+    elif name == "lossaware":
+        return LossSecondMomentResampler(diffusion)
+    elif name == "fixstep":
+        return FixSampler(diffusion)
+    else:
+        raise NotImplementedError(f"unknown schedule sampler: {name}")
+
+
+class ScheduleSampler(ABC):
+    """
+    A distribution over timesteps in the diffusion process, intended to reduce
+    variance of the objective.
+
+    By default, samplers perform unbiased importance sampling, in which the
+    objective's mean is unchanged.
+    However, subclasses may override sample() to change how the resampled
+    terms are reweighted, allowing for actual changes in the objective.
+    """
+
+    @abstractmethod
+    def weights(self):
+        """
+        Get a numpy array of weights, one per diffusion step.
+
+        The weights needn't be normalized, but must be positive.
+        """
+
+    def sample(self, batch_size, device):
+        """
+        Importance-sample timesteps for a batch.
+
+        :param batch_size: the number of timesteps.
+        :param device: the torch device to save to.
+        :return: a tuple (timesteps, weights):
+                 - timesteps: a tensor of timestep indices.
+                 - weights: a tensor of weights to scale the resulting losses.
+        """
+        w = self.weights()
+        p = w / np.sum(w)
+        indices_np = np.random.choice(len(p), size=(batch_size,), p=p)
+        indices = th.from_numpy(indices_np).long().to(device)
+        weights_np = 1 / (len(p) * p[indices_np])
+        weights = th.from_numpy(weights_np).float().to(device)
+        return indices, weights
+
+
+class UniformSampler(ScheduleSampler):
+    def __init__(self, diffusion):
+        self.diffusion = diffusion
+        self._weights = np.ones([diffusion.num_timesteps])
+
+    def weights(self):
+        return self._weights
+
+class FixSampler(ScheduleSampler):
+    def __init__(self, diffusion):
+        self.diffusion = diffusion
+
+        ###############################################################
+        ### You can custome your own sampling weight of steps here. ###
+        ###############################################################
+        self._weights = np.concatenate([np.ones([diffusion.num_timesteps//2]), np.zeros([diffusion.num_timesteps//2]) + 0.5])
+
+    def weights(self):
+        return self._weights
+
+
+class LossAwareSampler(ScheduleSampler):
+    def update_with_local_losses(self, local_ts, local_losses):
+        """
+        Update the reweighting using losses from a model.
+
+        Call this method from each rank with a batch of timesteps and the
+        corresponding losses for each of those timesteps.
+        This method will perform synchronization to make sure all of the ranks
+        maintain the exact same reweighting.
+
+        :param local_ts: an integer Tensor of timesteps.
+        :param local_losses: a 1D Tensor of losses.
+        """
+        batch_sizes = [
+            th.tensor([0], dtype=th.int32, device=local_ts.device)
+            for _ in range(dist.get_world_size())
+        ]
+        dist.all_gather(
+            batch_sizes,
+            th.tensor([len(local_ts)], dtype=th.int32, device=local_ts.device),
+        )
+
+        # Pad all_gather batches to be the maximum batch size.
+        batch_sizes = [x.item() for x in batch_sizes]
+        max_bs = max(batch_sizes)
+
+        timestep_batches = [th.zeros(max_bs).to(local_ts) for bs in batch_sizes]
+        loss_batches = [th.zeros(max_bs).to(local_losses) for bs in batch_sizes]
+        dist.all_gather(timestep_batches, local_ts)
+        dist.all_gather(loss_batches, local_losses)
+        timesteps = [
+            x.item() for y, bs in zip(timestep_batches, batch_sizes) for x in y[:bs]
+        ]
+        losses = [x.item() for y, bs in zip(loss_batches, batch_sizes) for x in y[:bs]]
+        self.update_with_all_losses(timesteps, losses)
+
+    @abstractmethod
+    def update_with_all_losses(self, ts, losses):
+        """
+        Update the reweighting using losses from a model.
+
+        Sub-classes should override this method to update the reweighting
+        using losses from the model.
+
+        This method directly updates the reweighting without synchronizing
+        between workers. It is called by update_with_local_losses from all
+        ranks with identical arguments. Thus, it should have deterministic
+        behavior to maintain state across workers.
+
+        :param ts: a list of int timesteps.
+        :param losses: a list of float losses, one per timestep.
+        """
+
+
+class LossSecondMomentResampler(LossAwareSampler):
+    def __init__(self, diffusion, history_per_term=10, uniform_prob=0.001):
+        self.diffusion = diffusion
+        self.history_per_term = history_per_term
+        self.uniform_prob = uniform_prob
+        self._loss_history = np.zeros(
+            [diffusion.num_timesteps, history_per_term], dtype=np.float64
+        )
+        self._loss_counts = np.zeros([diffusion.num_timesteps], dtype=np.int64)
+
+    def weights(self):
+        if not self._warmed_up():
+            return np.ones([self.diffusion.num_timesteps], dtype=np.float64)
+        weights = np.sqrt(np.mean(self._loss_history ** 2, axis=-1))
+        weights /= np.sum(weights)
+        weights *= 1 - self.uniform_prob
+        weights += self.uniform_prob / len(weights)
+        return weights
+
+    def update_with_all_losses(self, ts, losses):
+        for t, loss in zip(ts, losses):
+            if self._loss_counts[t] == self.history_per_term:
+                # Shift out the oldest loss term.
+                self._loss_history[t, :-1] = self._loss_history[t, 1:]
+                self._loss_history[t, -1] = loss
+            else:
+                self._loss_history[t, self._loss_counts[t]] = loss
+                self._loss_counts[t] += 1
+
+    def _warmed_up(self):
+        return (self._loss_counts == self.history_per_term).all()
+
+
+File: diffuseq\text_datasets.py
+--------------------------------------------------
+Content of diffuseq\text_datasets.py:
+# import blobfile as bf
+import numpy as np
+from torch.utils.data import DataLoader, Dataset
+
+import torch
+import json
+import psutil
+import datasets
+from datasets import Dataset as Dataset2
+
+def load_data_text(
+    batch_size, 
+    seq_len, 
+    deterministic=False, 
+    data_args=None, 
+    model_emb=None,
+    split='train', 
+    loaded_vocab=None,
+    loop=True,
+):
+    """
+    For a dataset, create a generator over (seqs, kwargs) pairs.
+
+    Each seq is an (bsz, len, h) float tensor, and the kwargs dict contains zero or
+    more keys, each of which map to a batched Tensor of their own.
+    The kwargs dict can be used for some meta information.
+
+    :param batch_size: the batch size of each returned pair.
+    :param seq_len: the max sequence length (one-side).
+    :param deterministic: if True, yield results in a deterministic order.
+    :param data_args: including dataset directory, num of dataset, basic settings, etc.
+    :param model_emb: loaded word embeddings.
+    :param loaded_vocab: loaded word vocabs.
+    :param loop: loop to get batch data or not.
+    """
+
+    print('#'*30, '\nLoading text data...')
+
+    training_data = get_corpus(data_args, seq_len, split=split, loaded_vocab=loaded_vocab)
+
+    dataset = TextDataset(
+        training_data,
+        data_args,
+        model_emb=model_emb
+    )
+
+    data_loader = DataLoader(
+        dataset,
+        batch_size=batch_size,  # 20,
+        # drop_last=True,
+        shuffle=not deterministic,
+        num_workers=0,
+    )
+    if loop:
+        return infinite_loader(data_loader)
+    else:
+        # print(data_loader)
+        return iter(data_loader)
+
+def infinite_loader(data_loader):
+    while True:
+        yield from data_loader
+
+def helper_tokenize(sentence_lst, vocab_dict, seq_len):
+    # Process.memory_info is expressed in bytes, so convert to megabytes
+    print(f"RAM used: {psutil.Process().memory_info().rss / (1024 * 1024):.2f} MB")
+    raw_datasets = Dataset2.from_dict(sentence_lst)
+    print(raw_datasets)
+    print(f"RAM used: {psutil.Process().memory_info().rss / (1024 * 1024):.2f} MB")
+
+    def tokenize_function(examples):
+        input_id_x = vocab_dict.encode_token(examples['src'])
+        input_id_y = vocab_dict.encode_token(examples['trg'])
+        result_dict = {'input_id_x': input_id_x, 'input_id_y': input_id_y}
+
+        return result_dict
+
+    tokenized_datasets = raw_datasets.map(
+        tokenize_function,
+        batched=True,
+        num_proc=4,
+        remove_columns=['src', 'trg'],
+        load_from_cache_file=True,
+        desc="Running tokenizer on dataset",
+    )
+    print('### tokenized_datasets', tokenized_datasets)
+    print('### tokenized_datasets...example', tokenized_datasets['input_id_x'][0])
+    print(f"RAM used: {psutil.Process().memory_info().rss / (1024 * 1024):.2f} MB")
+
+    def merge_and_mask(group_lst):
+        lst = []
+        mask = []
+        for i in range(len(group_lst['input_id_x'])):
+            end_token = group_lst['input_id_x'][i][-1]
+            src = group_lst['input_id_x'][i][:-1]
+            trg = group_lst['input_id_y'][i][:-1]
+            while len(src) + len(trg) > seq_len - 3:
+                if len(src)>len(trg):
+                    src.pop()
+                elif len(src)<len(trg):
+                    trg.pop()
+                else:
+                    src.pop()
+                    trg.pop()
+            src.append(end_token)
+            trg.append(end_token)
+
+            lst.append(src + [vocab_dict.sep_token_id] + trg)
+            mask.append([0]*(len(src)+1))
+        group_lst['input_ids'] = lst
+        group_lst['input_mask'] = mask
+        return group_lst
+    
+    tokenized_datasets = tokenized_datasets.map(
+        merge_and_mask,
+        batched=True,
+        num_proc=1,
+        desc=f"merge and mask",
+    )
+    
+    def pad_function(group_lst):
+        max_length = seq_len
+        group_lst['input_ids'] = _collate_batch_helper(group_lst['input_ids'], vocab_dict.pad_token_id, max_length)
+        group_lst['input_mask'] = _collate_batch_helper(group_lst['input_mask'], 1, max_length)
+        return group_lst
+
+    print(f"RAM used: {psutil.Process().memory_info().rss / (1024 * 1024):.2f} MB")
+
+    lm_datasets = tokenized_datasets.map(
+        pad_function,
+        batched=True,
+        num_proc=1,
+        desc=f"padding",
+    )
+
+    print(lm_datasets, 'padded dataset')
+    print(f"RAM used: {psutil.Process().memory_info().rss / (1024 * 1024):.2f} MB")
+
+    raw_datasets = datasets.DatasetDict()
+    raw_datasets['train'] = lm_datasets
+    print(f"RAM used: {psutil.Process().memory_info().rss / (1024 * 1024):.2f} MB")
+    return raw_datasets
+
+
+def get_corpus(data_args, seq_len, split='train', loaded_vocab=None):
+
+    print('#'*30, '\nLoading dataset {} from {}...'.format(data_args.dataset, data_args.data_dir))
+
+    sentence_lst = {'src':[], 'trg': []}
+    
+    if split == 'train':
+        print('### Loading form the TRAIN set...')
+        path = f'{data_args.data_dir}/train.jsonl'
+    elif split == 'valid':
+        print('### Loading form the VALID set...')
+        path = f'{data_args.data_dir}/valid.jsonl'
+    elif split == 'test':
+        print('### Loading form the TEST set...')
+        path = f'{data_args.data_dir}/test.jsonl'
+    else:
+        assert False, "invalid split for dataset"
+
+    with open(path, 'r') as f_reader:
+        for row in f_reader:
+            sentence_lst['src'].append(json.loads(row)['src'].strip())
+            sentence_lst['trg'].append(json.loads(row)['trg'].strip())
+
+    print('### Data samples...\n', sentence_lst['src'][:2], sentence_lst['trg'][:2])
+        
+    # get tokenizer.
+    vocab_dict = loaded_vocab
+
+    train_dataset = helper_tokenize(sentence_lst, vocab_dict, seq_len)
+    return train_dataset
+
+
+class TextDataset(Dataset):
+    def __init__(self, text_datasets, data_args, model_emb=None):
+        super().__init__()
+        self.text_datasets = text_datasets
+        self.length = len(self.text_datasets['train'])
+        self.data_args = data_args
+        self.model_emb = model_emb
+
+    def __len__(self):
+        return self.length
+
+    def __getitem__(self, idx):
+        with torch.no_grad():
+
+            input_ids = self.text_datasets['train'][idx]['input_ids']
+            hidden_state = self.model_emb(torch.tensor(input_ids))
+
+            # obtain the input vectors, only used when word embedding is fixed (not trained end-to-end)
+            arr = np.array(hidden_state, dtype=np.float32)
+
+            out_kwargs = {}
+            out_kwargs['input_ids'] = np.array(self.text_datasets['train'][idx]['input_ids'])
+            out_kwargs['input_mask'] = np.array(self.text_datasets['train'][idx]['input_mask'])
+
+            return arr, out_kwargs
+
+def _collate_batch_helper(examples, pad_token_id, max_length, return_mask=False):
+    result = torch.full([len(examples), max_length], pad_token_id, dtype=torch.int64).tolist()
+    mask_ = torch.full([len(examples), max_length], pad_token_id, dtype=torch.int64).tolist()
+    for i, example in enumerate(examples):
+        curr_len = min(len(example), max_length)
+        result[i][:curr_len] = example[:curr_len]
+        mask_[i][:curr_len] = [1] * curr_len
+    if return_mask:
+        return result, mask_
+    return result
+
+File: diffuseq\transformer_model.py
+--------------------------------------------------
+Content of diffuseq\transformer_model.py:
+from transformers import AutoConfig
+# from transformers import BertEncoder
+from transformers.models.bert.modeling_bert import BertEncoder, BertModel
+import torch
+
+import numpy as np
+import torch as th
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .utils.nn import (
+    SiLU,
+    linear,
+    timestep_embedding,
+)
+
+class TransformerNetModel(nn.Module):
+    """
+    The full Transformer model with attention and timestep embedding.
+
+    :param input_dims: dims of the input Tensor.
+    :param output_dims: dims of the output Tensor.
+    :param hidden_t_dim: dims of time embedding.
+    :param dropout: the dropout probability.
+    :param config/config_name: the config of PLMs.
+    :param init_pretrained: bool, init whole network params with PLMs.
+    :param vocab_size: the size of vocabulary
+    """
+
+    def __init__(
+        self,
+        input_dims,
+        output_dims,
+        hidden_t_dim,
+        dropout=0,
+        config=None,
+        config_name='bert-base-uncased',
+        vocab_size=None,
+        init_pretrained='no',
+        logits_mode=1,
+    ):
+        super().__init__()
+
+        if config is None:
+            config = AutoConfig.from_pretrained(config_name)
+            config.hidden_dropout_prob = dropout
+
+        self.input_dims = input_dims
+        self.hidden_t_dim = hidden_t_dim
+        self.output_dims = output_dims
+        self.dropout = dropout
+        self.logits_mode = logits_mode
+        self.hidden_size = config.hidden_size
+
+        self.word_embedding = nn.Embedding(vocab_size, self.input_dims)
+        self.lm_head = nn.Linear(self.input_dims, vocab_size)
+        with th.no_grad():
+            self.lm_head.weight = self.word_embedding.weight
+
+        time_embed_dim = hidden_t_dim * 4
+        self.time_embed = nn.Sequential(
+            linear(hidden_t_dim, time_embed_dim),
+            SiLU(),
+            linear(time_embed_dim, config.hidden_size),
+        )
+
+        if self.input_dims != config.hidden_size:
+            self.input_up_proj = nn.Sequential(nn.Linear(input_dims, config.hidden_size),
+                                              nn.Tanh(), nn.Linear(config.hidden_size, config.hidden_size))
+        
+        if init_pretrained == 'bert':
+            print('initializing from pretrained bert...')
+            print(config)
+            temp_bert = BertModel.from_pretrained(config_name, config=config)
+
+            self.word_embedding = temp_bert.embeddings.word_embeddings
+            with th.no_grad():
+                self.lm_head.weight = self.word_embedding.weight
+            # self.lm_head.weight.requires_grad = False
+            # self.word_embedding.weight.requires_grad = False
+            
+            self.input_transformers = temp_bert.encoder
+            self.register_buffer("position_ids", torch.arange(config.max_position_embeddings).expand((1, -1)))
+            self.position_embeddings = temp_bert.embeddings.position_embeddings
+            self.LayerNorm = temp_bert.embeddings.LayerNorm
+
+            del temp_bert.embeddings
+            del temp_bert.pooler
+
+        elif init_pretrained == 'no':
+            self.input_transformers = BertEncoder(config)
+
+            self.register_buffer("position_ids", torch.arange(config.max_position_embeddings).expand((1, -1)))
+            self.position_embeddings = nn.Embedding(config.max_position_embeddings, config.hidden_size)
+            self.LayerNorm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
+        
+        else:
+            assert False, "invalid type of init_pretrained"
+        
+        self.dropout = nn.Dropout(config.hidden_dropout_prob)
+
+        if self.output_dims != config.hidden_size:
+            self.output_down_proj = nn.Sequential(nn.Linear(config.hidden_size, config.hidden_size),
+                                                nn.Tanh(), nn.Linear(config.hidden_size, self.output_dims))
+
+    def get_embeds(self, input_ids):
+        return self.word_embedding(input_ids)
+
+    def get_logits(self, hidden_repr):
+        #self.logits_mode=2
+        if self.logits_mode == 1:
+            return self.lm_head(hidden_repr)
+        elif self.logits_mode == 2: # standard cosine similarity
+            text_emb = hidden_repr
+            emb_norm = (self.lm_head.weight ** 2).sum(-1).view(-1, 1)  # vocab
+            text_emb_t = th.transpose(text_emb.view(-1, text_emb.size(-1)), 0, 1)  # d, bsz*seqlen
+            arr_norm = (text_emb ** 2).sum(-1).view(-1, 1)  # bsz*seqlen, 1
+            dist = emb_norm + arr_norm.transpose(0, 1) - 2.0 * th.mm(self.lm_head.weight,
+                                                                     text_emb_t)  # (vocab, d) x (d, bsz*seqlen)
+            scores = th.sqrt(th.clamp(dist, 0.0, np.inf)).view(emb_norm.size(0), hidden_repr.size(0),
+                                                               hidden_repr.size(1)) # vocab, bsz*seqlen
+            scores = -scores.permute(1, 2, 0).contiguous()
+            return scores
+        else:
+            raise NotImplementedError
+
+
+    def forward(self, x, timesteps):
+        """
+        Apply the model to an input batch.
+
+        :param x: an [N x C x ...] Tensor of inputs.
+        :param timesteps: a 1-D batch of timesteps.
+        :return: an [N x C x ...] Tensor of outputs.
+        """
+        emb_t = self.time_embed(timestep_embedding(timesteps, self.hidden_t_dim))
+
+        if self.input_dims != self.hidden_size:
+            emb_x = self.input_up_proj(x)
+        else:
+            emb_x = x
+
+        seq_length = x.size(1)
+        position_ids = self.position_ids[:, : seq_length ]
+        # print(emb_x.shape, emb_t.shape, self.position_embeddings)
+        emb_inputs = self.position_embeddings(position_ids) + emb_x + emb_t.unsqueeze(1).expand(-1, seq_length, -1)
+        emb_inputs = self.dropout(self.LayerNorm(emb_inputs))
+
+        input_trans_hidden_states = self.input_transformers(emb_inputs).last_hidden_state
+        
+        if self.output_dims != self.hidden_size:
+            h = self.output_down_proj(input_trans_hidden_states)
+        else:
+            h = input_trans_hidden_states
+        h = h.type(x.dtype)
+        return h
+
+
+File: diffuseq\__init__.py
+--------------------------------------------------
+Content of diffuseq\__init__.py:
+
+
+File: diffuseq\utils\dist_util.py
+--------------------------------------------------
+Content of diffuseq\utils\dist_util.py:
+"""
+Helpers for distributed training.
+"""
+
+import io
+import os
+import socket
+
+import blobfile as bf
+
+import torch as th
+import torch.distributed as dist
+
+# Change this to reflect your cluster layout.
+
+def setup_dist():
+    """
+    Setup a distributed process group.
+    """
+    if dist.is_initialized():
+        return
+
+    backend = "gloo" if not th.cuda.is_available() else "nccl"
+
+    if backend == "gloo":
+        hostname = "localhost"
+    else:
+        hostname = socket.gethostbyname(socket.getfqdn())
+
+    if os.environ.get("LOCAL_RANK") is None:
+        os.environ["MASTER_ADDR"] = hostname
+        os.environ["RANK"] = str(0)
+        os.environ["WORLD_SIZE"] = str(1)
+        port = _find_free_port()
+        os.environ["MASTER_PORT"] = str(port)
+        os.environ['LOCAL_RANK'] = str(0)
+    
+    dist.init_process_group(backend=backend, init_method="env://")
+
+
+def dev():
+    """
+    Get the device to use for torch.distributed.
+    """
+    if th.cuda.is_available():
+        return th.device(f"cuda:{os.environ['LOCAL_RANK']}")
+    return th.device("cpu")
+
+
+def load_state_dict(path, **kwargs):
+    """
+    Load a PyTorch file.
+    """
+    # if int(os.environ['LOCAL_RANK']) == 0:
+    with bf.BlobFile(path, "rb") as f:
+        data = f.read()
+    return th.load(io.BytesIO(data), **kwargs)
+
+
+def sync_params(params):
+    """
+    Synchronize a sequence of Tensors across ranks from rank 0.
+    """
+    for p in params:
+        with th.no_grad():
+            dist.broadcast(p, 0)
+
+
+def _find_free_port():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("", 0))
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        return s.getsockname()[1]
+    finally:
+        s.close()
+
+
+File: diffuseq\utils\fp16_util.py
+--------------------------------------------------
+Content of diffuseq\utils\fp16_util.py:
+"""
+Helpers to train with 16-bit precision.
+"""
+
+import torch.nn as nn
+from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
+
+
+def convert_module_to_f16(l):
+    """
+    Convert primitive modules to float16.
+    """
+    if isinstance(l, (nn.Conv1d, nn.Conv2d, nn.Conv3d)):
+        l.weight.data = l.weight.data.half()
+        l.bias.data = l.bias.data.half()
+
+
+def convert_module_to_f32(l):
+    """
+    Convert primitive modules to float32, undoing convert_module_to_f16().
+    """
+    if isinstance(l, (nn.Conv1d, nn.Conv2d, nn.Conv3d)):
+        l.weight.data = l.weight.data.float()
+        l.bias.data = l.bias.data.float()
+
+
+def make_master_params(model_params):
+    """
+    Copy model parameters into a (differently-shaped) list of full-precision
+    parameters.
+    """
+    master_params = _flatten_dense_tensors(
+        [param.detach().float() for param in model_params]
+    )
+    master_params = nn.Parameter(master_params)
+    master_params.requires_grad = True
+    return [master_params]
+
+
+def model_grads_to_master_grads(model_params, master_params):
+    """
+    Copy the gradients from the model parameters into the master parameters
+    from make_master_params().
+    """
+    master_params[0].grad = _flatten_dense_tensors(
+        [param.grad.data.detach().float() for param in model_params]
+    )
+
+
+def master_params_to_model_params(model_params, master_params):
+    """
+    Copy the master parameter data back into the model parameters.
+    """
+    # Without copying to a list, if a generator is passed, this will
+    # silently not copy any parameters.
+    model_params = list(model_params)
+
+    for param, master_param in zip(
+        model_params, unflatten_master_params(model_params, master_params)
+    ):
+        param.detach().copy_(master_param)
+
+
+def unflatten_master_params(model_params, master_params):
+    """
+    Unflatten the master parameters to look like model_params.
+    """
+    return _unflatten_dense_tensors(master_params[0].detach(), model_params)
+
+
+def zero_grad(model_params):
+    for param in model_params:
+        # Taken from https://pytorch.org/docs/stable/_modules/torch/optim/optimizer.html#Optimizer.add_param_group
+        if param.grad is not None:
+            param.grad.detach_()
+            param.grad.zero_()
+
+
+File: diffuseq\utils\logger.py
+--------------------------------------------------
+Content of diffuseq\utils\logger.py:
+"""
+Logger copied from OpenAI baselines to avoid extra RL-based dependencies:
+https://github.com/openai/baselines/blob/ea25b9e8b234e6ee1bca43083f8f3cf974143998/baselines/logger.py
+"""
+
+import os
+import sys
+import shutil
+import os.path as osp
+import json
+import time
+import datetime
+import tempfile
+import warnings
+from collections import defaultdict
+from contextlib import contextmanager
+# import wandb
+
+DEBUG = 10
+INFO = 20
+WARN = 30
+ERROR = 40
+
+DISABLED = 50
+
+
+class KVWriter(object):
+    def writekvs(self, kvs):
+        raise NotImplementedError
+
+
+class SeqWriter(object):
+    def writeseq(self, seq):
+        raise NotImplementedError
+
+
+class HumanOutputFormat(KVWriter, SeqWriter):
+    def __init__(self, filename_or_file):
+        if isinstance(filename_or_file, str):
+            self.file = open(filename_or_file, "wt")
+            self.own_file = True
+        else:
+            assert hasattr(filename_or_file, "read"), (
+                "expected file or str, got %s" % filename_or_file
+            )
+            self.file = filename_or_file
+            self.own_file = False
+
+    def writekvs(self, kvs):
+        # Create strings for printing
+        key2str = {}
+        for (key, val) in sorted(kvs.items()):
+            if hasattr(val, "__float__"):
+                valstr = "%-8.3g" % val
+            else:
+                valstr = str(val)
+            key2str[self._truncate(key)] = self._truncate(valstr)
+
+        # Find max widths
+        if len(key2str) == 0:
+            print("WARNING: tried to write empty key-value dict")
+            return
+        else:
+            keywidth = max(map(len, key2str.keys()))
+            valwidth = max(map(len, key2str.values()))
+
+        # Write out the data
+        dashes = "-" * (keywidth + valwidth + 7)
+        lines = [dashes]
+        for (key, val) in sorted(key2str.items(), key=lambda kv: kv[0].lower()):
+            lines.append(
+                "| %s%s | %s%s |"
+                % (key, " " * (keywidth - len(key)), val, " " * (valwidth - len(val)))
+            )
+        lines.append(dashes)
+        self.file.write("\n".join(lines) + "\n")
+
+        # Flush the output to the file
+        self.file.flush()
+
+    def _truncate(self, s):
+        maxlen = 30
+        return s[: maxlen - 3] + "..." if len(s) > maxlen else s
+
+    def writeseq(self, seq):
+        seq = list(seq)
+        for (i, elem) in enumerate(seq):
+            self.file.write(elem)
+            if i < len(seq) - 1:  # add space unless this is the last one
+                self.file.write(" ")
+        self.file.write("\n")
+        self.file.flush()
+
+    def close(self):
+        if self.own_file:
+            self.file.close()
+
+
+class JSONOutputFormat(KVWriter):
+    def __init__(self, filename):
+        self.file = open(filename, "wt")
+
+    def writekvs(self, kvs):
+        for k, v in sorted(kvs.items()):
+            if hasattr(v, "dtype"):
+                kvs[k] = float(v)
+        self.file.write(json.dumps(kvs) + "\n")
+        self.file.flush()
+
+    def close(self):
+        self.file.close()
+
+
+class CSVOutputFormat(KVWriter):
+    def __init__(self, filename):
+        self.file = open(filename, "w+t")
+        self.keys = []
+        self.sep = ","
+
+    def writekvs(self, kvs):
+        # Add our current row to the history
+        extra_keys = list(kvs.keys() - self.keys)
+        extra_keys.sort()
+        if extra_keys:
+            self.keys.extend(extra_keys)
+            self.file.seek(0)
+            lines = self.file.readlines()
+            self.file.seek(0)
+            for (i, k) in enumerate(self.keys):
+                if i > 0:
+                    self.file.write(",")
+                self.file.write(k)
+            self.file.write("\n")
+            for line in lines[1:]:
+                self.file.write(line[:-1])
+                self.file.write(self.sep * len(extra_keys))
+                self.file.write("\n")
+        for (i, k) in enumerate(self.keys):
+            if i > 0:
+                self.file.write(",")
+            v = kvs.get(k)
+            if v is not None:
+                self.file.write(str(v))
+        self.file.write("\n")
+        self.file.flush()
+
+    def close(self):
+        self.file.close()
+
+
+class TensorBoardOutputFormat(KVWriter):
+    """
+    Dumps key/value pairs into TensorBoard's numeric format.
+    """
+
+    def __init__(self, dir):
+        os.makedirs(dir, exist_ok=True)
+        self.dir = dir
+        self.step = 1
+        prefix = "events"
+        path = osp.join(osp.abspath(dir), prefix)
+        import tensorflow as tf
+        from tensorflow.python import pywrap_tensorflow
+        from tensorflow.core.util import event_pb2
+        from tensorflow.python.util import compat
+
+        self.tf = tf
+        self.event_pb2 = event_pb2
+        self.pywrap_tensorflow = pywrap_tensorflow
+        self.writer = pywrap_tensorflow.EventsWriter(compat.as_bytes(path))
+
+    def writekvs(self, kvs):
+        def summary_val(k, v):
+            kwargs = {"tag": k, "simple_value": float(v)}
+            return self.tf.Summary.Value(**kwargs)
+
+        summary = self.tf.Summary(value=[summary_val(k, v) for k, v in kvs.items()])
+        event = self.event_pb2.Event(wall_time=time.time(), summary=summary)
+        event.step = (
+            self.step
+        )  # is there any reason why you'd want to specify the step?
+        self.writer.WriteEvent(event)
+        self.writer.Flush()
+        self.step += 1
+
+    def close(self):
+        if self.writer:
+            self.writer.Close()
+            self.writer = None
+
+
+def make_output_format(format, ev_dir, log_suffix=""):
+    os.makedirs(ev_dir, exist_ok=True)
+    if format == "stdout":
+        return HumanOutputFormat(sys.stdout)
+    elif format == "log":
+        return HumanOutputFormat(osp.join(ev_dir, "log%s.txt" % log_suffix))
+    elif format == "json":
+        return JSONOutputFormat(osp.join(ev_dir, "progress%s.json" % log_suffix))
+    elif format == "csv":
+        return CSVOutputFormat(osp.join(ev_dir, "progress%s.csv" % log_suffix))
+    elif format == "tensorboard":
+        return TensorBoardOutputFormat(osp.join(ev_dir, "tb%s" % log_suffix))
+    else:
+        raise ValueError("Unknown format specified: %s" % (format,))
+
+
+# ================================================================
+# API
+# ================================================================
+
+
+def logkv(key, val):
+    """
+    Log a value of some diagnostic
+    Call this once for each diagnostic quantity, each iteration
+    If called many times, last value will be used.
+    """
+    get_current().logkv(key, val)
+
+
+def logkv_mean(key, val):
+    """
+    The same as logkv(), but if called many times, values averaged.
+    """
+    get_current().logkv_mean(key, val)
+
+
+def logkvs(d):
+    """
+    Log a dictionary of key-value pairs
+    """
+    for (k, v) in d.items():
+        logkv(k, v)
+
+
+def dumpkvs():
+    """
+    Write all of the diagnostics from the current iteration
+    """
+    return get_current().dumpkvs()
+
+
+def getkvs():
+    return get_current().name2val
+
+
+def log(*args, level=INFO):
+    """
+    Write the sequence of args, with no separators, to the console and output files (if you've configured an output file).
+    """
+    get_current().log(*args, level=level)
+
+
+def debug(*args):
+    log(*args, level=DEBUG)
+
+
+def info(*args):
+    log(*args, level=INFO)
+
+
+def warn(*args):
+    log(*args, level=WARN)
+
+
+def error(*args):
+    log(*args, level=ERROR)
+
+
+def set_level(level):
+    """
+    Set logging threshold on current logger.
+    """
+    get_current().set_level(level)
+
+
+def set_comm(comm):
+    get_current().set_comm(comm)
+
+
+def get_dir():
+    """
+    Get directory that log files are being written to.
+    will be None if there is no output directory (i.e., if you didn't call start)
+    """
+    return get_current().get_dir()
+
+
+record_tabular = logkv
+dump_tabular = dumpkvs
+
+
+@contextmanager
+def profile_kv(scopename):
+    logkey = "wait_" + scopename
+    tstart = time.time()
+    try:
+        yield
+    finally:
+        get_current().name2val[logkey] += time.time() - tstart
+
+
+def profile(n):
+    """
+    Usage:
+    @profile("my_func")
+    def my_func(): code
+    """
+
+    def decorator_with_name(func):
+        def func_wrapper(*args, **kwargs):
+            with profile_kv(n):
+                return func(*args, **kwargs)
+
+        return func_wrapper
+
+    return decorator_with_name
+
+
+# ================================================================
+# Backend
+# ================================================================
+
+
+def get_current():
+    if Logger.CURRENT is None:
+        _configure_default_logger()
+
+    return Logger.CURRENT
+
+
+class Logger(object):
+    DEFAULT = None  # A logger with no output files. (See right below class definition)
+    # So that you can still log to the terminal without setting up any output files
+    CURRENT = None  # Current logger being used by the free functions above
+
+    def __init__(self, dir, output_formats, comm=None):
+        self.name2val = defaultdict(float)  # values this iteration
+        self.name2cnt = defaultdict(int)
+        self.level = INFO
+        self.dir = dir
+        self.output_formats = output_formats
+        self.comm = comm
+
+    # Logging API, forwarded
+    # ----------------------------------------
+    def logkv(self, key, val):
+        self.name2val[key] = val
+
+    def logkv_mean(self, key, val):
+        oldval, cnt = self.name2val[key], self.name2cnt[key]
+        self.name2val[key] = oldval * cnt / (cnt + 1) + val / (cnt + 1)
+        self.name2cnt[key] = cnt + 1
+
+    def dumpkvs(self, prefix=None):
+        if self.comm is None:
+            d = self.name2val
+        else:
+            d = mpi_weighted_mean(
+                self.comm,
+                {
+                    name: (val, self.name2cnt.get(name, 1))
+                    for (name, val) in self.name2val.items()
+                },
+            )
+            if self.comm.rank != 0:
+                d["dummy"] = 1  # so we don't get a warning about empty dict
+        # LISA
+        out = d.copy()  # Return the dict for unit testing purposes
+        # if int(os.environ['LOCAL_RANK']) == 0:
+        #     wandb.log({**d})
+        #     for fmt in self.output_formats:
+        #         if isinstance(fmt, KVWriter):
+        #             fmt.writekvs(d)
+        self.name2val.clear()
+        self.name2cnt.clear()
+        return out
+
+    def log(self, *args, level=INFO):
+        if self.level <= level:
+            self._do_log(args)
+
+    # Configuration
+    # ----------------------------------------
+    def set_level(self, level):
+        self.level = level
+
+    def set_comm(self, comm):
+        self.comm = comm
+
+    def get_dir(self):
+        return self.dir
+
+    def close(self):
+        for fmt in self.output_formats:
+            fmt.close()
+
+    # Misc
+    # ----------------------------------------
+    def _do_log(self, args):
+        for fmt in self.output_formats:
+            if isinstance(fmt, SeqWriter):
+                fmt.writeseq(map(str, args))
+
+
+def get_rank_without_mpi_import():
+    # check environment variables here instead of importing mpi4py
+    # to avoid calling MPI_Init() when this module is imported
+    for varname in ["PMI_RANK", "OMPI_COMM_WORLD_RANK"]:
+        if varname in os.environ:
+            return int(os.environ[varname])
+    return 0
+
+
+def mpi_weighted_mean(comm, local_name2valcount):
+    """
+    Copied from: https://github.com/openai/baselines/blob/ea25b9e8b234e6ee1bca43083f8f3cf974143998/baselines/common/mpi_util.py#L110
+    Perform a weighted average over dicts that are each on a different node
+    Input: local_name2valcount: dict mapping key -> (value, count)
+    Returns: key -> mean
+    """
+    all_name2valcount = comm.gather(local_name2valcount)
+    if comm.rank == 0:
+        name2sum = defaultdict(float)
+        name2count = defaultdict(float)
+        for n2vc in all_name2valcount:
+            for (name, (val, count)) in n2vc.items():
+                try:
+                    val = float(val)
+                except ValueError:
+                    if comm.rank == 0:
+                        warnings.warn(
+                            "WARNING: tried to compute mean on non-float {}={}".format(
+                                name, val
+                            )
+                        )
+                else:
+                    name2sum[name] += val * count
+                    name2count[name] += count
+        return {name: name2sum[name] / name2count[name] for name in name2sum}
+    else:
+        return {}
+
+
+def configure(dir=None, format_strs=None, comm=None, log_suffix=""):
+    """
+    If comm is provided, average all numerical stats across that comm
+    """
+    if dir is None:
+        dir = os.getenv("OPENAI_LOGDIR")
+    if dir is None:
+        dir = osp.join(
+            tempfile.gettempdir(),
+            datetime.datetime.now().strftime("openai-%Y-%m-%d-%H-%M-%S-%f"),
+        )
+    assert isinstance(dir, str)
+    dir = os.path.expanduser(dir)
+    os.makedirs(os.path.expanduser(dir), exist_ok=True)
+
+    rank = get_rank_without_mpi_import()
+    if rank > 0:
+        log_suffix = log_suffix + "-rank%03i" % rank
+
+    if format_strs is None:
+        if rank == 0:
+            format_strs = os.getenv("OPENAI_LOG_FORMAT", "stdout,log,csv").split(",")
+        else:
+            format_strs = os.getenv("OPENAI_LOG_FORMAT_MPI", "log").split(",")
+    format_strs = filter(None, format_strs)
+    output_formats = [make_output_format(f, dir, log_suffix) for f in format_strs]
+
+    Logger.CURRENT = Logger(dir=dir, output_formats=output_formats, comm=comm)
+    if output_formats:
+        log("Logging to %s" % dir)
+
+
+def _configure_default_logger():
+    configure()
+    Logger.DEFAULT = Logger.CURRENT
+
+
+def reset():
+    if Logger.CURRENT is not Logger.DEFAULT:
+        Logger.CURRENT.close()
+        Logger.CURRENT = Logger.DEFAULT
+        log("Reset logger")
+
+
+@contextmanager
+def scoped_configure(dir=None, format_strs=None, comm=None):
+    prevlogger = Logger.CURRENT
+    configure(dir=dir, format_strs=format_strs, comm=comm)
+    try:
+        yield
+    finally:
+        Logger.CURRENT.close()
+        Logger.CURRENT = prevlogger
+
+
+
+File: diffuseq\utils\losses.py
+--------------------------------------------------
+Content of diffuseq\utils\losses.py:
+"""
+Helpers for various likelihood-based losses. These are ported from the original
+Ho et al. diffusion models codebase:
+https://github.com/hojonathanho/diffusion/blob/1e0dceb3b3495bbe19116a5e1b3596cd0706c543/diffusion_tf/utils.py
+"""
+
+import numpy as np
+
+import torch as th
+
+
+def normal_kl(mean1, logvar1, mean2, logvar2):
+    """
+    Compute the KL divergence between two gaussians.
+
+    Shapes are automatically broadcasted, so batches can be compared to
+    scalars, among other use cases.
+    """
+    tensor = None
+    for obj in (mean1, logvar1, mean2, logvar2):
+        if isinstance(obj, th.Tensor):
+            tensor = obj
+            break
+    assert tensor is not None, "at least one argument must be a Tensor"
+
+    # Force variances to be Tensors. Broadcasting helps convert scalars to
+    # Tensors, but it does not work for th.exp().
+    logvar1, logvar2 = [
+        x if isinstance(x, th.Tensor) else th.tensor(x).to(tensor)
+        for x in (logvar1, logvar2)
+    ]
+
+    # print(logvar2.shape)
+    # temp1 = 0.5 * (-1.0 + logvar2 - logvar1 + th.exp(logvar1 - logvar2))
+    # print(f'const = {temp1.mean()}, coef={(th.exp(-logvar2) * 0.5).mean()}, mse={((mean1 - mean2) ** 2).mean().item()}')
+
+    return 0.5 * (
+        -1.0
+        + logvar2
+        - logvar1
+        + th.exp(logvar1 - logvar2)
+        + ((mean1 - mean2) ** 2) * th.exp(-logvar2)
+    )
+
+
+def approx_standard_normal_cdf(x):
+    """
+    A fast approximation of the cumulative distribution function of the
+    standard normal.
+    """
+    return 0.5 * (1.0 + th.tanh(np.sqrt(2.0 / np.pi) * (x + 0.044715 * th.pow(x, 3))))
+
+
+def discretized_gaussian_log_likelihood(x, *, means, log_scales):
+    """
+    Compute the log-likelihood of a Gaussian distribution discretizing to a
+    given image.
+
+    :param x: the target images. It is assumed that this was uint8 values,
+              rescaled to the range [-1, 1].
+    :param means: the Gaussian mean Tensor.
+    :param log_scales: the Gaussian log stddev Tensor.
+    :return: a tensor like x of log probabilities (in nats).
+    """
+    assert x.shape == means.shape == log_scales.shape
+    centered_x = x - means
+    inv_stdv = th.exp(-log_scales)
+    plus_in = inv_stdv * (centered_x + 1.0 / 255.0)
+    cdf_plus = approx_standard_normal_cdf(plus_in)
+    min_in = inv_stdv * (centered_x - 1.0 / 255.0)
+    cdf_min = approx_standard_normal_cdf(min_in)
+    log_cdf_plus = th.log(cdf_plus.clamp(min=1e-12))
+    log_one_minus_cdf_min = th.log((1.0 - cdf_min).clamp(min=1e-12))
+    cdf_delta = cdf_plus - cdf_min
+    log_probs = th.where(
+        x < -0.999,
+        log_cdf_plus,
+        th.where(x > 0.999, log_one_minus_cdf_min, th.log(cdf_delta.clamp(min=1e-12))),
+    )
+    assert log_probs.shape == x.shape
+    return log_probs
+
+def gaussian_density(x, *, means, log_scales):
+    from torch.distributions import Normal
+    normal_dist = Normal(means, log_scales.exp())
+    logp = normal_dist.log_prob(x)
+    return logp 
+
+
+def discretized_text_log_likelihood(x, *, means, log_scales):
+    """
+    Compute the log-likelihood of a Gaussian distribution discretizing to a
+    given image.
+
+    :param x: the target images. It is assumed that this was uint8 values,
+              rescaled to the range [-1, 1].
+    :param means: the Gaussian mean Tensor.
+    :param log_scales: the Gaussian log stddev Tensor.
+    :return: a tensor like x of log probabilities (in nats).
+    """
+    print(x.shape, means.shape)
+    # assert x.shape == means.shape == log_scales.shape
+    print(x, means) 
+    centered_x = x - means
+    inv_stdv = th.exp(-log_scales)
+    plus_in = inv_stdv * (centered_x + 1.0 / 255.0)
+    cdf_plus = approx_standard_normal_cdf(plus_in)
+    min_in = inv_stdv * (centered_x - 1.0 / 255.0)
+    cdf_min = approx_standard_normal_cdf(min_in)
+    log_cdf_plus = th.log(cdf_plus.clamp(min=1e-12))
+    log_one_minus_cdf_min = th.log((1.0 - cdf_min).clamp(min=1e-12))
+    cdf_delta = cdf_plus - cdf_min
+    log_probs = th.where(
+        x < -0.999,
+        log_cdf_plus,
+        th.where(x > 0.999, log_one_minus_cdf_min, th.log(cdf_delta.clamp(min=1e-12))),
+    )
+    assert log_probs.shape == x.shape
+    return log_probs
+
+
+File: diffuseq\utils\nn.py
+--------------------------------------------------
+Content of diffuseq\utils\nn.py:
+"""
+Various utilities for neural networks.
+"""
+
+import math
+
+import torch as th
+import torch.nn as nn
+
+# PyTorch 1.7 has SiLU, but we support PyTorch 1.5.
+class SiLU(nn.Module):
+    def forward(self, x):
+        return x * th.sigmoid(x)
+
+
+class GroupNorm32(nn.GroupNorm):
+    def forward(self, x):
+        return super().forward(x.float()).type(x.dtype)
+
+def linear(*args, **kwargs):
+    """
+    Create a linear module.
+    """
+    return nn.Linear(*args, **kwargs)
+
+
+def avg_pool_nd(dims, *args, **kwargs):
+    """
+    Create a 1D, 2D, or 3D average pooling module.
+    """
+    if dims == 1:
+        return nn.AvgPool1d(*args, **kwargs)
+    elif dims == 2:
+        return nn.AvgPool2d(*args, **kwargs)
+    elif dims == 3:
+        return nn.AvgPool3d(*args, **kwargs)
+    raise ValueError(f"unsupported dimensions: {dims}")
+
+
+def update_ema(target_params, source_params, rate=0.99):
+    """
+    Update target parameters to be closer to those of source parameters using
+    an exponential moving average.
+
+    :param target_params: the target parameter sequence.
+    :param source_params: the source parameter sequence.
+    :param rate: the EMA rate (closer to 1 means slower).
+    """
+    for targ, src in zip(target_params, source_params):
+        targ.detach().mul_(rate).add_(src, alpha=1 - rate)
+
+
+def zero_module(module):
+    """
+    Zero out the parameters of a module and return it.
+    """
+    for p in module.parameters():
+        p.detach().zero_()
+    return module
+
+
+def scale_module(module, scale):
+    """
+    Scale the parameters of a module and return it.
+    """
+    for p in module.parameters():
+        p.detach().mul_(scale)
+    return module
+
+
+def mean_flat(tensor):
+    """
+    Take the mean over all non-batch dimensions.
+    """
+    return tensor.mean(dim=list(range(1, len(tensor.shape))))
+
+
+def normalization(channels):
+    """
+    Make a standard normalization layer.
+
+    :param channels: number of input channels.
+    :return: an nn.Module for normalization.
+    """
+    return GroupNorm32(32, channels)
+
+
+def timestep_embedding(timesteps, dim, max_period=10000):
+    """
+    Create sinusoidal timestep embeddings.
+
+    :param timesteps: a 1-D Tensor of N indices, one per batch element.
+                      These may be fractional.
+    :param dim: the dimension of the output.
+    :param max_period: controls the minimum frequency of the embeddings.
+    :return: an [N x dim] Tensor of positional embeddings.
+    """
+    half = dim // 2
+    freqs = th.exp(
+        -math.log(max_period) * th.arange(start=0, end=half, dtype=th.float32) / half
+    ).to(device=timesteps.device)
+    args = timesteps[:, None].float() * freqs[None]
+    embedding = th.cat([th.cos(args), th.sin(args)], dim=-1)
+    if dim % 2:
+        embedding = th.cat([embedding, th.zeros_like(embedding[:, :1])], dim=-1)
+    return embedding
+
+
+File: diffuseq\utils\__init__.py
+--------------------------------------------------
+Content of diffuseq\utils\__init__.py:
+
+File: scripts\eval_seq2seq.py
+--------------------------------------------------
+Content of scripts\eval_seq2seq.py:
+import os, sys, glob, json
+import numpy as np
+import argparse
+import torch
+
+from torchmetrics.text.rouge import ROUGEScore
+rougeScore = ROUGEScore()
+from bert_score import score
+
+from nltk.translate.bleu_score import sentence_bleu, SmoothingFunction
+import nltk
+
+def get_bleu(recover, reference):
+    return sentence_bleu([recover.split()], reference.split(), smoothing_function=SmoothingFunction().method4,)
+
+def selectBest(sentences):
+    selfBleu = [[] for i in range(len(sentences))]
+    for i, s1 in enumerate(sentences):
+        for j, s2 in enumerate(sentences):
+            score = get_bleu(s1, s2)
+            selfBleu[i].append(score)
+    for i, s1 in enumerate(sentences):
+        selfBleu[i][i] = 0
+    idx = np.argmax(np.sum(selfBleu, -1))
+    return sentences[idx]
+
+def get_bleu(recover, reference):
+    return sentence_bleu([recover.split()], reference.split(), smoothing_function=SmoothingFunction().method4,)
+
+def diversityOfSet(sentences):
+    selfBleu = []
+    # print(sentences)
+    for i, sentence in enumerate(sentences):
+        for j in range(i+1, len(sentences)):
+            # print(sentence, sentences[j])
+            score = get_bleu(sentence, sentences[j])
+            selfBleu.append(score)
+    if len(selfBleu)==0:
+        selfBleu.append(0)
+    div4 = distinct_n_gram_inter_sent(sentences, 4)
+    return np.mean(selfBleu), div4
+
+
+def distinct_n_gram(hypn,n):
+    dist_list = []
+    for hyp in hypn:
+        hyp_ngrams = []
+        hyp_ngrams += nltk.ngrams(hyp.split(), n)
+        total_ngrams = len(hyp_ngrams)
+        unique_ngrams = len(list(set(hyp_ngrams)))
+        if total_ngrams == 0:
+            return 0
+        dist_list.append(unique_ngrams/total_ngrams)
+    return  np.mean(dist_list)
+
+
+def distinct_n_gram_inter_sent(hypn, n):
+    hyp_ngrams = []
+    for hyp in hypn:
+        hyp_ngrams += nltk.ngrams(hyp.split(), n)
+    total_ngrams = len(hyp_ngrams)
+    unique_ngrams = len(list(set(hyp_ngrams)))
+    if total_ngrams == 0:
+        return 0
+    dist_n = unique_ngrams/total_ngrams
+    return  dist_n
+
+if __name__ == '__main__':
+
+    parser = argparse.ArgumentParser(description='decoding args.')
+    parser.add_argument('--folder', type=str, default='', help='path to the folder of decoded texts')
+    parser.add_argument('--mbr', action='store_true', help='mbr decoding or not')
+    parser.add_argument('--sos', type=str, default='[CLS]', help='start token of the sentence')
+    parser.add_argument('--eos', type=str, default='[SEP]', help='end token of the sentence')
+    parser.add_argument('--sep', type=str, default='[SEP]', help='sep token of the sentence')
+    parser.add_argument('--pad', type=str, default='[PAD]', help='pad token of the sentence')
+
+    args = parser.parse_args()
+
+    files = sorted(glob.glob(f"{args.folder}/*json"))
+    sample_num = 0
+    with open(files[0], 'r') as f:
+        for row in f:
+            sample_num += 1
+
+    sentenceDict = {}
+    referenceDict = {}
+    sourceDict = {}
+    for i in range(sample_num):
+        sentenceDict[i] = []
+        referenceDict[i] = []
+        sourceDict[i] = []
+
+    div4 = []
+    selfBleu = []
+
+    for path in files:
+        print(path)
+        sources = []
+        references = []
+        recovers = []
+        bleu = []
+        rougel = []
+        avg_len = []
+        dist1 = []
+
+        with open(path, 'r') as f:
+            cnt = 0
+            for row in f:
+
+                source = json.loads(row)['source'].strip()
+                reference = json.loads(row)['reference'].strip()
+                recover = json.loads(row)['recover'].strip()
+                source = source.replace(args.eos, '').replace(args.sos, '')
+                reference = reference.replace(args.eos, '').replace(args.sos, '').replace(args.sep, '')
+                recover = recover.replace(args.eos, '').replace(args.sos, '').replace(args.sep, '').replace(args.pad, '')
+
+                sources.append(source)
+                references.append(reference)
+                recovers.append(recover)
+                avg_len.append(len(recover.split(' ')))
+                bleu.append(get_bleu(recover, reference))
+                rougel.append(rougeScore(recover, reference)['rougeL_fmeasure'].tolist())
+                dist1.append(distinct_n_gram([recover], 1))
+
+                sentenceDict[cnt].append(recover)
+                referenceDict[cnt].append(reference)
+                sourceDict[cnt].append(source)
+                cnt += 1
+                
+        P, R, F1 = score(recovers, references, model_type='microsoft/deberta-xlarge-mnli', lang='en', verbose=True)
+
+        print('*'*30)
+        print('avg BLEU score', np.mean(bleu))
+        print('avg ROUGE-L score', np.mean(rougel))
+        print('avg berscore', torch.mean(F1))
+        print('avg dist1 score', np.mean(dist1))
+        print('avg len', np.mean(avg_len))
+
+    if len(files)>1:
+        if not args.mbr:
+            print('*'*30)
+            print('Compute diversity...')
+            print('*'*30)
+            for k, v in sentenceDict.items():
+                if len(v) == 0:
+                    continue
+                sb, d4 = diversityOfSet(v)
+                selfBleu.append(sb)
+                div4.append(d4)
+
+            print('avg selfBleu score', np.mean(selfBleu))
+            print('avg div4 score', np.mean(div4))
+        
+        else:
+            print('*'*30)
+            print('MBR...')
+            print('*'*30)
+            bleu = []
+            rougel = []
+            avg_len = []
+            dist1 = []
+            recovers = []
+            references = []
+            sources = []
+
+
+            for k, v in sentenceDict.items():
+                if len(v) == 0 or len(referenceDict[k]) == 0:
+                    continue
+
+                recovers.append(selectBest(v))
+                references.append(referenceDict[k][0])
+                sources.append(sourceDict[k][0])
+
+            for (source, reference, recover) in zip(sources, references, recovers):
+                bleu.append(get_bleu(recover, reference))
+                rougel.append(rougeScore(recover, reference)['rougeL_fmeasure'].tolist())
+                avg_len.append(len(recover.split(' ')))
+                dist1.append(distinct_n_gram([recover], 1))
+
+            # print(len(recovers), len(references), len(recovers))
+            
+            P, R, F1 = score(recovers, references, model_type='microsoft/deberta-xlarge-mnli', lang='en', verbose=True)
+
+            print('*'*30)
+            print('avg BLEU score', np.mean(bleu))
+            print('avg ROUGE-l score', np.mean(rougel))
+            print('avg berscore', torch.mean(F1))
+            print('avg dist1 score', np.mean(dist1))
+
+File: scripts\run_decode.py
+--------------------------------------------------
+Content of scripts\run_decode.py:
+import os, sys, glob
+import argparse
+sys.path.append('.')
+sys.path.append('..')
+
+if __name__ == '__main__':
+
+    parser = argparse.ArgumentParser(description='decoding args.')
+    parser.add_argument('--model_dir', type=str, default='', help='path to the folder of diffusion model')
+    parser.add_argument('--seed', type=int, default=111, help='random seed')
+    parser.add_argument('--step', type=int, default=1000, help='if less than diffusion training steps, like 1000, use ddim sampling')
+
+    parser.add_argument('--bsz', type=int, default=32, help='batch size')
+    parser.add_argument('--split', type=str, default='test', choices=['train', 'valid', 'test'], help='dataset split used to decode')
+
+    parser.add_argument('--top_p', type=int, default=-1, help='top p used in sampling, default is off')
+    parser.add_argument('--pattern', type=str, default='ema', help='training pattern')
+    
+    args = parser.parse_args()
+
+    # set working dir to the upper folder
+    abspath = os.path.abspath(sys.argv[0])
+    dname = os.path.dirname(abspath)
+    dname = os.path.dirname(dname)
+    os.chdir(dname)
+
+    output_lst = []
+    for lst in glob.glob(args.model_dir):
+        print(lst)
+        checkpoints = sorted(glob.glob(f"{lst}/{args.pattern}*.pt"))[::-1]
+
+        out_dir = 'generation_outputs'
+        if not os.path.isdir(out_dir):
+            os.mkdir(out_dir)
+
+        for checkpoint_one in checkpoints:
+
+            COMMAND = f'python -m torch.distributed.launch --nproc_per_node=1 --master_port={12233 + int(args.seed)} --use_env sample_seq2seq.py ' \
+            f'--model_path {checkpoint_one} --step {args.step} ' \
+            f'--batch_size {args.bsz} --seed2 {args.seed} --split {args.split} ' \
+            f'--out_dir {out_dir} --top_p {args.top_p} '
+            print(COMMAND)
+            
+            os.system(COMMAND)
+    
+    print('#'*30, 'decoding finished...')
+
+
+File: scripts\run_decode.sh
+--------------------------------------------------
+Content of scripts\run_decode.sh:
+#!/bin/bash
+
+#SBATCH --job-name=diffuseq
+#SBATCH --mail-type=ALL
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=8
+#SBATCH --mem-per-cpu=5g
+#SBATCH --gres=gpu:1
+#SBATCH --time=3:00:00
+#SBATCH --account=eecs598s007f22_class
+#SBATCH --partition=spgpu
+#SBATCH --mail-user=yiweilyu@umich.edu
+#SBATCH --export=ALL
+
+
+
+python -u run_decode.py \
+--model_dir /home/yiweilyu/DiffuSeq/diffusion_models/diffuseq_TPA_h128_lr1e-05_t1000_sqrt_lossaware_seed103_TPA20230111-17:39:51 \
+--seed 132 \
+--split test \
+--pattern ema_0.9999_1
+
+
+
+
+File: scripts\run_decode2.sh
+--------------------------------------------------
+Content of scripts\run_decode2.sh:
+#!/bin/bash
+
+#SBATCH --job-name=diffuseq
+#SBATCH --mail-type=ALL
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=4
+#SBATCH --mem-per-cpu=10g
+#SBATCH --gres=gpu:1
+#SBATCH --time=03:00:00
+#SBATCH --account=eecs598s007f22_class
+#SBATCH --partition=spgpu
+#SBATCH --mail-user=yiweilyu@umich.edu
+#SBATCH --export=ALL
+
+
+
+python -u run_decode.py \
+--model_dir /scratch/tocho_root/tocho1/yiweilyu/diffuseq_single_fusion_h128_lr0.0001_t1000_sqrt_lossaware_seed102_single_fusion20221206-21:31:40 \
+--seed 123 \
+--split test \
+--pattern ema_0.9999_052
+
+
+File: scripts\run_train.py
+--------------------------------------------------
+Content of scripts\run_train.py:
+import sys
+import os
+import argparse
+import time
+sys.path.append('.')
+import os
+os.environ['TORCH_DIST_BACKEND'] = 'gloo'
+
+if __name__ == '__main__':
+
+    parser = argparse.ArgumentParser(description='training args.')
+    parser.add_argument('--dataset', type=str, default='', help='name of training dataset')
+    parser.add_argument('--data_dir', type=str, default='../datasets', help='path to training dataset')
+
+    parser.add_argument('--noise_schedule', type=str, default='cosine', choices=['linear', 'cosine', 'sqrt', 'trunc_cos', 'trunc_lin', 'pw_lin'], help='the distribution of noises')
+    parser.add_argument('--diff_steps', type=int, default=4000, help='diffusion steps')
+    parser.add_argument('--schedule_sampler', type=str, default='uniform', choices=['uniform', 'lossaware', 'fixstep'], help='schedule sampler of timesteps')
+
+    parser.add_argument('--seq_len', type=int, default=128, help='max len of input sequence')
+    parser.add_argument('--hidden_t_dim', type=int, default=128, help='hidden size of time embedding')
+    parser.add_argument('--hidden_dim', type=int, default=128, help='hidden size of word embedding')
+    parser.add_argument('--learning_steps', type=int, default=40000, help='total steps of learning')
+    parser.add_argument('--save_interval', type=int, default=10000, help='save step')
+    parser.add_argument('--resume_checkpoint', type=str, default='none', help='path to resume checkpoint, like xxx/xxx.pt')
+    parser.add_argument('--lr', type=float, default=1e-04, help='learning rate')
+    parser.add_argument('--bsz', type=int, default=64, help='batch size')
+    parser.add_argument('--microbatch', type=int, default=64, help='microbatch size')
+    parser.add_argument('--seed', type=int, default=101, help='random seed')
+
+    parser.add_argument('--config_name', type=str, default='bert-base-uncased', help='config of pre-trained models')
+    parser.add_argument('--vocab', type=str, default='bert', help='use bert vocab or load external vocab dict if given as path')
+    parser.add_argument('--use_plm_init', type=str, default='no', choices=['no', 'bert'], help='load init parameter from the pre-trained lm')
+
+    parser.add_argument('--notes', type=str, default='-', help='as training notes or specifical args')
+    parser.add_argument('--app', type=str, default='', help='other input args')
+
+    args = parser.parse_args()
+
+    # set working dir to the upper folder
+    abspath = os.path.abspath(sys.argv[0])
+    dname = os.path.dirname(abspath)
+    dname = os.path.dirname(dname)
+    os.chdir(dname)
+
+    folder_name = "diffusion_models/"
+
+    if int(os.environ['LOCAL_RANK']) == 0:
+        if not os.path.isdir(folder_name):
+            os.mkdir(folder_name)
+
+    Model_FILE = f"diffuseq_{args.dataset}_h{args.hidden_dim}_lr{args.lr}" \
+                f"_t{args.diff_steps}_{args.noise_schedule}_{args.schedule_sampler}" \
+                f"_seed{args.seed}"
+    if args.notes:
+        args.notes += time.strftime("%Y%m%d-%H:%M:%S")
+        Model_FILE = Model_FILE + f'_{args.notes}'
+    Model_FILE = os.path.join(folder_name, Model_FILE)
+
+    if int(os.environ['LOCAL_RANK']) == 0:
+        if not os.path.isdir(Model_FILE):
+            os.mkdir(Model_FILE)
+
+    COMMANDLINE = f" OPENAI_LOGDIR={Model_FILE}  " \
+                  f"TOKENIZERS_PARALLELISM=false " \
+                  f"python train.py   " \
+                  f"--checkpoint_path {Model_FILE} " \
+                  f"--dataset {args.dataset} --data_dir {args.data_dir} --vocab {args.vocab} --use_plm_init {args.use_plm_init} " \
+                  f"--lr {args.lr} " \
+                  f"--batch_size {args.bsz} --microbatch {args.microbatch} " \
+                  f"--diffusion_steps {args.diff_steps} " \
+                  f"--noise_schedule {args.noise_schedule} " \
+                  f"--schedule_sampler {args.schedule_sampler} --resume_checkpoint {args.resume_checkpoint} " \
+                  f"--seq_len {args.seq_len} --hidden_t_dim {args.hidden_t_dim} --seed {args.seed} " \
+                  f"--hidden_dim {args.hidden_dim} " \
+                  f"--learning_steps {args.learning_steps} --save_interval {args.save_interval} " \
+                  f"--config_name {args.config_name} --notes {args.notes}"
+
+    COMMANDLINE += " " + args.app
+
+    if int(os.environ['LOCAL_RANK']) == 0:
+        with open(os.path.join(Model_FILE, 'saved_bash.sh'), 'w') as f:
+            print(COMMANDLINE, file=f)
+
+    print(COMMANDLINE)
+    os.system(COMMANDLINE)
+
+
+File: scripts\tohypref.py
+--------------------------------------------------
+Content of scripts\tohypref.py:
+import json
+#f=open('/scratch/tocho_root/tocho0/yiweilyu/diffuseq_TPA_h128_lr0.0001_t1000_sqrt_lossaware_seed102_TPA20221202-17:31:46')
+#f = open('../generation_outputs/diffuseq_SBR_h128_lr0.0001_t1000_sqrt_lossaware_seed102_SBR20221205-11:27:05/ema_0.9999_008000.pt.samples/seed132_step0.json')
+#f = open('../generation_outputs/diffuseq_AEM_h128_lr0.0001_t1000_sqrt_lossaware_seed102_AEM20221203-02:30:54/ema_0.9999_040000.pt.samples/seed132_step0.json')
+#f=open('../generation_outputs/diffuseq_ARR_h128_lr0.0001_t1000_sqrt_lossaware_seed103_ARR20221205-17:11:46/ema_0.9999_032000.pt.samples/seed132_step0.json')
+#f=open('../generation_outputs/diffuseq_PPR_h128_lr1e-05_t1000_sqrt_lossaware_seed103_PPR20221205-17:05:43/ema_0.9999_034000.pt.samples/seed123_step0.json')
+#f=open('generation_outputs/diffuseq_PP_Front_Back_ADJADV_Removal_h128_lr0.0001_t1000_sqrt_lossaware_seed102_PP_Front_Back_ADJADV_Removal20221205-13:24:38/ema_0.9999_010000.pt.samples/seed132_step0.json')
+#f=open('../generation_outputs/diffuseq_IAD_h128_lr0.0001_t1000_sqrt_lossaware_seed103_IAD20221206-14:56:44/ema_0.9999_030000.pt.samples/seed132_step0.json')
+#f=open('../generation_outputs/diffuseq_PPR_h128_lr1e-05_t1000_sqrt_lossaware_seed103_PPR20221207-12:46:43/ema_0.9999_050000.pt.samples/seed132_step0.json')
+#f=open('../generation_outputs/diffuseq_single_fusion_h128_lr0.0001_t1000_sqrt_lossaware_seed102_single_fusion20221206-21:31:40/ema_0.9999_052000.pt.samples/seed123_step0.json')
+#f=open('../generation_outputs/diffuseq_SBR_h128_lr1e-05_t1000_sqrt_lossaware_seed103_SBR20221208-18:04:16/ema_0.9999_050000.pt.samples/seed132_step0.json')
+#f=open('../generation_outputs/diffuseq_VEM_h128_lr1e-05_t1000_sqrt_lossaware_seed103_VEM20221209-17:17:49/ema_0.9999_036000.pt.samples/seed132_step0.json')
+#f=open('../generation_outputs/diffuseq_PFB_h128_lr1e-05_t1000_sqrt_lossaware_seed103_PFB20221210-20:02:51/ema_0.9999_050000.pt.samples/seed132_step0.json')
+f=open('../generation_outputs/diffuseq_EMFTI_h128_lr1e-05_t1000_sqrt_lossaware_seed103_EMFTI20230111-17:39:51/ema_0.9999_100000.pt.samples/seed132_step0.json')
+
+lines = f.readlines()
+"""
+for i in range(1,4):
+    for j in range(5,6):
+        g1 = open('../hyp'+str(i)+str(j)+'.txt','w+')
+        g2 = open('../ref'+str(i)+str(j)+'.txt','w+')
+        for line in lines:
+            d = json.loads(line)
+            if d['source'][6] == str(i) and d['source'][8] == str(j):
+                g1.write(d['recover'][6:-6]+'\n')
+                g2.write(d['reference'][6:-6]+'\n')
+        g1.close()
+        g2.close()
+"""
+"""
+for i in range(0,13):
+    g1 = open('../hyp'+str(i)+'.txt','w+')
+    g2 = open('../ref'+str(i)+'.txt','w+')
+
+    for line in lines:
+        d = json.loads(line)
+        if d['source'][6:6+len(str(i))] == str(i):
+            g1.write(d['recover'][6:-6]+'\n')
+            g2.write(d['reference'][6:-6]+'\n')
+    g1.close()
+    g2.close()
+"""
+
+g1 = open('../hyp.txt','w+')
+g2 = open('../ref.txt','w+')
+
+for line in lines:
+    d = json.loads(line)
+    g1.write(d['recover'][6:-6]+'\n')
+    g2.write(d['reference'][6:-6]+'\n')
+g1.close()
+g2.close()
+f.close()
+
+
+File: scripts\train.sh
+--------------------------------------------------
+Content of scripts\train.sh:
+#!/bin/bash
+
+#SBATCH --job-name=diffuseq
+#SBATCH --mail-type=ALL
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=12
+#SBATCH --mem-per-cpu=10g
+#SBATCH --gres=gpu:2
+#SBATCH --time=240:00:00
+#SBATCH --partition=spgpu
+#SBATCH --export=ALL
+
+
+# python -m torch.distributed.launch --nproc_per_node=2 --master_port=12258 --use_env run_train.py \
+# python -m torch.distributed.run run_train.py \
+# --diff_steps 1000 \
+# --lr 0.00001 \
+# --learning_steps 100000 \
+# --save_interval 1000 \
+# --seed 103 \
+# --noise_schedule sqrt \
+# --hidden_dim 128 \
+# --bsz 1024 \
+# --microbatch 256 \
+# --dataset TPA \
+# --data_dir /mnt/c/TopicsInDL/datasets/TPA \
+# --vocab bert \
+# --seq_len 64 \
+# --schedule_sampler lossaware \
+# --notes TPA
+#--model_path diffusion_models/diffuseq_TFU_h768_lr0.0001_t1000_sqrt_lossaware_seed102_TFU20221130-16:15:47/ema_0.9999_029000.pt
+
+# python -m torch.distributed.run  run_train.py --diff_steps 1000 --lr 0.00001 --learning_steps 100000 --save_interval 1000 --seed 103 --noise_schedule sqrt --hidden_dim 128 --bsz 1024 --microbatch 256 --dataset TPA --data_dir ~/DiffuSeq/datasets/TPA --vocab bert --seq_len 64 --schedule_sampler lossaware --notes TPA
+
+python -m torch.distributed.run run_train.py
