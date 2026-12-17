@@ -15,6 +15,7 @@ environment configuration and package installation instructions.
 | `datasets/` | Processed [StylePTB](https://github.com/lvyiwei1/StylePTB) splits, one directory per transfer |
 | `results/` | Hypothesis/reference outputs used for metric evaluation, plus scratch notes |
 | `presentations/` | Project presentations |
+| `refs/` | Third-party reference papers — not ours, see [`refs/README.md`](refs/README.md) |
 | `Report.pdf` | Project report |
 | `main.ipynb`, `dump.py`, `tsne.py` | Exploratory and analysis helpers |
 | `requirements.txt`, `requirements-original.txt` | Pinned environment |
